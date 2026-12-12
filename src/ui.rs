@@ -235,33 +235,24 @@ pub fn account_row(ui: &mut Ui, rect: Rect, idx: usize, key: &str, p: &Profile, 
         ui.painter().circle_stroke(ar.center(), 22.0, Stroke::new(2.0, GREEN));
         ui.painter().circle_filled(ar.center() + vec2(14.0, 14.0), 5.0, GREEN);
     }
-    ui.add_space(6.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(&p.name).strong().size(15.0));
-        let sub = if !p.email.is_empty() {
-            p.email.clone()
-        } else {
-            p.dir.clone().unwrap_or_else(|| "(pasta padrão do Claude)".into())
-        };
-        ui.label(RichText::new(sub).weak().size(12.0));
-    });
+    // Nome e subtítulo centralizados na vertical da linha.
+    let tx = ar.right() + 12.0;
+    let sub = if !p.email.is_empty() { p.email.clone() } else { p.dir.clone().unwrap_or_else(|| "(pasta padrão do Claude)".into()) };
+    let cy = rect.center().y;
+    ui.painter().text(Pos2::new(tx, cy - 9.0), Align2::LEFT_CENTER, &p.name, FontId::proportional(15.0), Color32::from_rgb(0xf0, 0xeb, 0xe2));
+    ui.painter().text(Pos2::new(tx, cy + 10.0), Align2::LEFT_CENTER, sub, FontId::proportional(12.0), MUTED);
 
-    // Da direita p/ esquerda: Launch (sempre no fim), lixeira, lápis, status.
+    // Da direita p/ esquerda: Launch (sempre no fim), lápis (colado nele), lixeira, status.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let label = if active { "Reabrir" } else { "Launch" };
         if button(ui, label, Kind::Accent, !busy, Some(86.0)).clicked() {
             act = Some(Act::Launch(idx));
         }
-        if p.dir.is_some() {
-            if icon_button(ui, Icon::Trash, "Remover da lista", RED).clicked() {
-                act = Some(Act::Delete(idx));
-            }
-        } else {
-            ui.add_space(32.0 + ui.spacing().item_spacing.x); // mantém o alinhamento
-        }
         if icon_button(ui, Icon::Pencil, "Editar conta", ACCENT_HI).clicked() {
             act = Some(Act::Edit(idx));
+        }
+        if p.dir.is_some() && icon_button(ui, Icon::Trash, "Remover da lista", RED).clicked() {
+            act = Some(Act::Delete(idx));
         }
         ui.add_space(10.0);
         session_flag(ui, sess);

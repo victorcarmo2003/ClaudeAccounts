@@ -42,6 +42,11 @@ pub fn default_exe() -> String {
         .into_owned()
 }
 
+/// %USERPROFILE%\AppData — onde ficam as pastas das contas.
+pub fn appdata_root() -> PathBuf {
+    home().join("AppData")
+}
+
 pub fn default_dir_for(name: &str) -> String {
     let slug: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     home().join("AppData").join(format!("Claude-{slug}")).to_string_lossy().into_owned()
@@ -72,6 +77,13 @@ impl Config {
         }
         let mut profiles = vec![Profile { name: "Padrão".into(), email: String::new(), dir: None }];
         profiles.extend(scan_existing());
+        // Exemplo pronto para quem está começando: AppData\Claude-Work.
+        if !profiles.iter().any(|p| p.name.eq_ignore_ascii_case("work")) {
+            let d = default_dir_for("Work");
+            if fs::create_dir_all(&d).is_ok() {
+                profiles.push(Profile { name: "Work".into(), email: String::new(), dir: Some(d) });
+            }
+        }
         let c = Config { exe_path: default_exe(), close_before_open: true, profiles };
         c.save();
         c
@@ -179,15 +191,12 @@ pub fn data_dir(p: &Profile) -> PathBuf {
     if let Some(d) = &p.dir {
         return PathBuf::from(d);
     }
-    // App MSIX redireciona o Roaming para dentro do pacote.
-    let pk = PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_default()).join("Packages");
-    if let Ok(rd) = fs::read_dir(pk) {
+    // Pasta padrão do app (MSIX): %LOCALAPPDATA%\Claude-Data\claude_<id>
+    let base = PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_default()).join("Claude-Data");
+    if let Ok(rd) = fs::read_dir(&base) {
         for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with("Claude_") {
-                let c = e.path().join("LocalCache").join("Roaming").join("Claude");
-                if c.exists() {
-                    return c;
-                }
+            if e.file_name().to_string_lossy().starts_with("claude_") && e.path().is_dir() {
+                return e.path();
             }
         }
     }

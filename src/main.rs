@@ -2,10 +2,11 @@
 #![allow(float_literal_f32_fallback)]
 
 mod claude;
+mod tray;
 mod ui;
 
 use claude::{Config, Profile, Session};
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText};
+use eframe::egui::{self, Color32, Margin, RichText};
 use std::{
     collections::HashMap,
     sync::mpsc,
@@ -50,10 +51,19 @@ struct App {
     tx: mpsc::Sender<Result<(), String>>,
     srx: mpsc::Receiver<Vec<(String, Session)>>,
     stx: mpsc::Sender<Vec<(String, Session)>>,
+    _tray: Option<tray_icon::TrayIcon>,
+    logo: egui::TextureHandle,
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let ctx = &cc.egui_ctx;
+        if let Ok(h) = cc.window_handle() {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                tray::set_hwnd(w.hwnd.get());
+            }
+        }
         setup_style(ctx);
         let (tx, rx) = mpsc::channel();
         let (stx, srx) = mpsc::channel();
@@ -75,6 +85,12 @@ impl App {
             tx,
             srx,
             stx,
+            _tray: tray::create(),
+            logo: ctx.load_texture(
+                "logo",
+                egui::ColorImage::from_rgba_unmultiplied([64, 64], tray::ICON64),
+                egui::TextureOptions::LINEAR,
+            ),
         };
         app.check_sessions(ctx);
         app
@@ -140,15 +156,13 @@ impl App {
             self.check_sessions(ctx);
             self.last_session_scan = Instant::now();
         }
-        ctx.request_repaint_after(Duration::from_secs(3));
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     // ---------- sidebar ----------
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(9), ACCENT);
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "C", egui::FontId::proportional(17.0), DARK);
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(egui::vec2(32.0, 32.0)));
             ui.vertical(|ui| {
                 ui.add_space(2.0);
                 ui.label(RichText::new("Claude").strong().size(15.0));
@@ -320,11 +334,26 @@ impl App {
     fn about(&mut self, ui: &mut egui::Ui) {
         ui.heading("Sobre");
         ui.add_space(12.0);
+        let para = |ui: &mut egui::Ui, t: &str| {
+            ui.add(egui::Label::new(RichText::new(t)).wrap_mode(egui::TextWrapMode::Wrap));
+        };
         card(ui, |ui| {
-            ui.label("Cada conta é uma pasta de dados separada, aberta com:");
+            ui.set_max_width(520.0);
+            ui.label(RichText::new("Como funciona").strong());
+            para(ui, "Cada conta é uma pasta de dados separada. Ao clicar em Launch, o app fecha o Claude aberto (se você deixar essa opção ligada) e abre de novo apontando para a pasta da conta:");
             ui.label(RichText::new("claude-desktop.exe --user-data-dir=\"<pasta>\"").monospace().small());
-            ui.add_space(6.0);
-            ui.label(RichText::new("A situação da sessão (válida/expirada) é lida do cookie de login guardado na pasta da conta. Com a conta aberta o arquivo fica travado, então o último estado conhecido é mantido.").weak().small());
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.set_max_width(520.0);
+            ui.label(RichText::new("Organização sugerida").strong());
+            para(ui, "Crie uma pasta por conta dentro de AppData, no formato Claude-Nome, por exemplo Claude-Work e Claude-Pessoal. O app já vem com a Claude-Work de exemplo e encontra sozinho as pastas com esse padrão.");
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.set_max_width(520.0);
+            ui.label(RichText::new("Sessão expirada").strong());
+            para(ui, "A situação da sessão vem do cookie de login guardado na pasta da conta. Com a conta aberta o arquivo fica travado, então o último estado conhecido é mantido.");
         });
     }
 
@@ -353,7 +382,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(dir).desired_width(250.0).hint_text("Padrão: AppData\\Claude-Nome"));
                             if button(ui, "Escolher…", Kind::Ghost, true, None).clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                if let Some(p) = rfd::FileDialog::new().set_directory(claude::appdata_root()).pick_folder() {
                                     *dir = p.to_string_lossy().into_owned();
                                 }
                             }
@@ -445,6 +474,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        tray::hide_if_minimized();
         self.poll(ctx);
         let modal_open = !matches!(self.modal, Modal::None);
 
@@ -470,8 +500,8 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([940.0, 600.0]).with_min_inner_size([700.0, 420.0]).with_title("Claude Accounts"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([940.0, 600.0]).with_min_inner_size([700.0, 420.0]).with_title("Claude Accounts").with_icon(egui::IconData { rgba: tray::ICON64.to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
-    eframe::run_native("Claude Accounts", opts, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+    eframe::run_native("Claude Accounts", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }

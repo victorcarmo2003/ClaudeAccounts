@@ -12,6 +12,14 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 rfd = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+tray-icon = { version = "0.19", default-features = false }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+resvg = { version = "0.45", default-features = false }
+winresource = "0.1"
+
 [profile.release]
 opt-level = "z"
 lto = true
