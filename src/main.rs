@@ -1,427 +1,466 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(float_literal_f32_fallback)]
 
-use eframe::egui::{self, Color32, RichText};
-use serde::{Deserialize, Serialize};
+mod claude;
+mod ui;
+
+use claude::{Config, Profile, Session};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText};
 use std::{
-    env, fs,
-    path::PathBuf,
-    process::Command,
+    collections::HashMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::System;
+use ui::*;
 
-const ACCENT: Color32 = Color32::from_rgb(0xd9, 0x77, 0x57);
-const OK: Color32 = Color32::from_rgb(0x6f, 0xbf, 0x73);
-const PALETTE: [Color32; 6] = [
-    Color32::from_rgb(0xd9, 0x77, 0x57),
-    Color32::from_rgb(0x6f, 0xbf, 0x73),
-    Color32::from_rgb(0x6a, 0xa9, 0xe8),
-    Color32::from_rgb(0xc5, 0x8b, 0xe0),
-    Color32::from_rgb(0xe6, 0xc3, 0x5c),
-    Color32::from_rgb(0x5c, 0xc7, 0xc0),
-];
-
-// ---------------- config ----------------
-
-#[derive(Serialize, Deserialize, Clone)]
-struct Profile {
-    name: String,
-    /// None = pasta padrão do Claude (sem a flag).
-    dir: Option<String>,
+#[derive(PartialEq, Clone, Copy)]
+enum Nav {
+    Accounts,
+    Settings,
+    About,
 }
-
-#[derive(Serialize, Deserialize)]
-struct Config {
-    exe_path: String,
-    close_before_open: bool,
-    profiles: Vec<Profile>,
-}
-
-fn home() -> PathBuf {
-    PathBuf::from(env::var("USERPROFILE").unwrap_or_default())
-}
-
-fn config_path() -> PathBuf {
-    PathBuf::from(env::var("APPDATA").unwrap_or_default())
-        .join("ClaudeAccounts")
-        .join("profiles.json")
-}
-
-fn default_exe() -> String {
-    PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_default())
-        .join("Microsoft")
-        .join("WindowsApps")
-        .join("claude-desktop.exe")
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// Descobre pastas `AppData\Claude-*` já existentes.
-fn scan_existing() -> Vec<Profile> {
-    let root = home().join("AppData");
-    let mut out = vec![];
-    if let Ok(rd) = fs::read_dir(&root) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = n.strip_prefix("Claude-") {
-                if e.path().is_dir() && !rest.is_empty() {
-                    out.push(Profile { name: rest.to_string(), dir: Some(e.path().to_string_lossy().into_owned()) });
-                }
-            }
-        }
-    }
-    out
-}
-
-impl Config {
-    fn load() -> Self {
-        if let Ok(s) = fs::read_to_string(config_path()) {
-            if let Ok(c) = serde_json::from_str(&s) {
-                return c;
-            }
-        }
-        let mut profiles = vec![Profile { name: "Padrão".into(), dir: None }];
-        profiles.extend(scan_existing());
-        let c = Config { exe_path: default_exe(), close_before_open: true, profiles };
-        c.save();
-        c
-    }
-
-    fn save(&self) {
-        let p = config_path();
-        if let Some(d) = p.parent() {
-            let _ = fs::create_dir_all(d);
-        }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(p, s);
-        }
-    }
-}
-
-// ---------------- processos ----------------
-
-fn norm(p: &str) -> String {
-    p.trim_matches('"').trim_end_matches(['\\', '/']).to_lowercase()
-}
-
-fn refresh(sys: &mut System) {
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet).with_cmd(UpdateKind::Always),
-    );
-}
-
-/// Processos do app desktop (MSIX). Não inclui o Claude Code CLI.
-fn desktop_procs(sys: &System) -> impl Iterator<Item = &sysinfo::Process> {
-    sys.processes().values().filter(|p| {
-        p.name().to_string_lossy().eq_ignore_ascii_case("claude.exe")
-            && p.exe().map_or(false, |e| e.to_string_lossy().contains("\\WindowsApps\\Claude_"))
-    })
-}
-
-/// Pastas de dados em uso ("default" quando sem a flag).
-fn running_dirs(sys: &mut System) -> Vec<String> {
-    refresh(sys);
-    let mut v: Vec<String> = desktop_procs(sys)
-        .map(|p| {
-            p.cmd()
-                .iter()
-                .find_map(|a| a.to_string_lossy().strip_prefix("--user-data-dir=").map(norm))
-                .unwrap_or_else(|| "default".into())
-        })
-        .collect();
-    v.sort();
-    v.dedup();
-    v
-}
-
-fn close_claude(sys: &mut System) -> Result<(), String> {
-    refresh(sys);
-    for p in desktop_procs(sys) {
-        p.kill();
-    }
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(250));
-        if running_dirs(sys).is_empty() {
-            return Ok(());
-        }
-    }
-    Err("Não consegui fechar o Claude por completo.".into())
-}
-
-fn launch(exe: &str, dir: &Option<String>, close: bool) -> Result<(), String> {
-    if !PathBuf::from(exe).exists() {
-        return Err(format!("Executável não encontrado: {exe}"));
-    }
-    if let Some(d) = dir {
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    if close {
-        close_claude(&mut System::new())?;
-    }
-    let mut cmd = Command::new(exe);
-    if let Some(d) = dir {
-        cmd.arg(format!("--user-data-dir={d}"));
-    }
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
-}
-
-// ---------------- UI ----------------
 
 enum Modal {
     None,
-    New { name: String, dir: String, err: String },
-    Rename { idx: usize, name: String },
-    Remove { idx: usize },
+    /// idx = None → nova conta.
+    Edit { idx: Option<usize>, name: String, email: String, dir: String, err: String },
+    Delete { idx: usize },
+}
+
+enum Act {
+    Launch(usize),
+    Edit(usize),
+    Delete(usize),
 }
 
 struct App {
     cfg: Config,
     sys: System,
     running: Vec<String>,
+    sessions: HashMap<String, Session>,
     last_scan: Instant,
+    last_session_scan: Instant,
+    nav: Nav,
+    filter: String,
     modal: Modal,
-    status: Option<(String, bool)>, // (texto, é_erro)
+    error: Option<String>,
     busy: bool,
     rx: mpsc::Receiver<Result<(), String>>,
     tx: mpsc::Sender<Result<(), String>>,
+    srx: mpsc::Receiver<Vec<(String, Session)>>,
+    stx: mpsc::Sender<Vec<(String, Session)>>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
+        setup_style(ctx);
         let (tx, rx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
         let mut sys = System::new();
-        let running = running_dirs(&mut sys);
-        App { cfg: Config::load(), sys, running, last_scan: Instant::now(), modal: Modal::None, status: None, busy: false, rx, tx }
+        let running = claude::running_dirs(&mut sys);
+        let app = App {
+            cfg: Config::load(),
+            sys,
+            running,
+            sessions: HashMap::new(),
+            last_scan: Instant::now(),
+            last_session_scan: Instant::now(),
+            nav: Nav::Accounts,
+            filter: String::new(),
+            modal: Modal::None,
+            error: None,
+            busy: false,
+            rx,
+            tx,
+            srx,
+            stx,
+        };
+        app.check_sessions(ctx);
+        app
     }
 
     fn is_active(&self, p: &Profile) -> bool {
-        let key = p.dir.as_deref().map(norm).unwrap_or_else(|| "default".into());
-        self.running.contains(&key)
+        self.running.contains(&claude::profile_key(p))
+    }
+
+    fn check_sessions(&self, ctx: &egui::Context) {
+        let items: Vec<_> = self.cfg.profiles.iter().map(|p| (claude::profile_key(p), claude::data_dir(p))).collect();
+        let (tx, ctx) = (self.stx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let out = items.into_iter().map(|(k, d)| (k, claude::check_session(&d))).collect();
+            let _ = tx.send(out);
+            ctx.request_repaint();
+        });
     }
 
     fn spawn_launch(&mut self, ctx: &egui::Context, dir: Option<String>) {
         self.busy = true;
-        self.status = None;
+        self.error = None;
         let (exe, close, tx, ctx) = (self.cfg.exe_path.clone(), self.cfg.close_before_open, self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(launch(&exe, &dir, close));
+            let _ = tx.send(claude::launch(&exe, &dir, close));
             ctx.request_repaint();
         });
     }
 
     fn spawn_close(&mut self, ctx: &egui::Context) {
         self.busy = true;
-        self.status = None;
+        self.error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(close_claude(&mut System::new()));
+            let _ = tx.send(claude::close_claude(&mut System::new()));
             ctx.request_repaint();
         });
     }
 
-    fn card(&mut self, ui: &mut egui::Ui, idx: usize) {
-        let p = self.cfg.profiles[idx].clone();
-        let active = self.is_active(&p);
-        let stroke = if active { OK } else { Color32::from_gray(60) };
-        egui::Frame::group(ui.style()).stroke(egui::Stroke::new(1.0_f32, stroke)).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
-            ui.set_width(250.0);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-                let h = p.name.chars().fold(0usize, |a, c| a.wrapping_mul(31).wrapping_add(c as usize));
-                ui.painter().circle_filled(rect.center(), 18.0, PALETTE[h % PALETTE.len()]);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    p.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
-                    egui::FontId::proportional(17.0),
-                    Color32::from_rgb(0x1a, 0x18, 0x14),
-                );
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&p.name).strong().size(15.0));
-                    if active {
-                        ui.label(RichText::new("aberta agora").color(OK).small());
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new(p.dir.as_deref().unwrap_or("(pasta padrão do Claude)")).monospace().small().weak());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let label = if active { "Reabrir" } else { "Abrir" };
-                let btn = egui::Button::new(RichText::new(label).color(Color32::from_rgb(0x1a, 0x18, 0x14)).strong()).fill(ACCENT);
-                if ui.add_enabled(!self.busy, btn).clicked() {
-                    self.spawn_launch(ui.ctx(), p.dir.clone());
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Ok(r) = self.rx.try_recv() {
+            self.busy = false;
+            if let Err(e) = r {
+                self.error = Some(e);
+            }
+            self.running = claude::running_dirs(&mut self.sys);
+            self.check_sessions(ctx);
+        }
+        while let Ok(list) = self.srx.try_recv() {
+            for (k, s) in list {
+                // Banco travado (conta aberta) → mantém o último estado conhecido.
+                if s == Session::Unknown && self.sessions.contains_key(&k) {
+                    continue;
                 }
-                if let Some(d) = &p.dir {
-                    if ui.small_button("Pasta").on_hover_text("Abrir pasta no Explorer").clicked() {
-                        let _ = Command::new("explorer").arg(d).spawn();
-                    }
-                    if ui.small_button("Renomear").clicked() {
-                        self.modal = Modal::Rename { idx, name: p.name.clone() };
-                    }
-                    if ui.small_button("✕").on_hover_text("Remover da lista (não apaga dados)").clicked() {
-                        self.modal = Modal::Remove { idx };
-                    }
+                self.sessions.insert(k, s);
+            }
+        }
+        if !self.busy && self.last_scan.elapsed() > Duration::from_secs(3) {
+            self.running = claude::running_dirs(&mut self.sys);
+            self.last_scan = Instant::now();
+        }
+        if !self.busy && self.last_session_scan.elapsed() > Duration::from_secs(60) {
+            self.check_sessions(ctx);
+            self.last_session_scan = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_secs(3));
+    }
+
+    // ---------- sidebar ----------
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(9), ACCENT);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "C", egui::FontId::proportional(17.0), DARK);
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new("Claude").strong().size(15.0));
+                ui.label(RichText::new("Accounts").weak().size(12.0));
+            });
+        });
+        ui.add_space(18.0);
+        let count = self.cfg.profiles.len();
+        if nav_item(ui, "Contas", Some(count), self.nav == Nav::Accounts).clicked() {
+            self.nav = Nav::Accounts;
+        }
+        if nav_item(ui, "Configurações", None, self.nav == Nav::Settings).clicked() {
+            self.nav = Nav::Settings;
+        }
+        if nav_item(ui, "Sobre", None, self.nav == Nav::About).clicked() {
+            self.nav = Nav::About;
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).weak().small());
+            ui.add_space(4.0);
+            let w = ui.available_width();
+            ui.allocate_ui(egui::vec2(w, 34.0), |ui| {
+                if button(ui, "Fechar Claude", Kind::Ghost, !self.busy, Some(w)).on_hover_text("Encerra todas as janelas do Claude Desktop").clicked() {
+                    self.spawn_close(ui.ctx());
                 }
             });
         });
     }
 
-    fn modals(&mut self, ctx: &egui::Context) {
-        let mut next: Option<Modal> = None;
-        match &mut self.modal {
-            Modal::None => {}
-            Modal::New { name, dir, err } => {
-                egui::Window::new("Nova conta").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                    ui.label("Nome");
-                    ui.text_edit_singleline(name).request_focus();
-                    ui.add_space(6.0);
-                    ui.label("Pasta de dados (opcional)");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(dir).hint_text("Padrão: AppData\\Claude-Nome").desired_width(260.0));
-                        if ui.button("Escolher…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                *dir = p.to_string_lossy().into_owned();
-                            }
-                        }
-                    });
-                    if !err.is_empty() {
-                        ui.colored_label(Color32::LIGHT_RED, err.as_str());
+    // ---------- contas ----------
+    fn accounts(&mut self, ui: &mut egui::Ui) {
+        let mut act: Option<Act> = None;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Contas");
+                ui.label(RichText::new("Escolha qual conta abrir no Claude Desktop.").weak());
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "+ Nova conta", Kind::Accent, true, None).clicked() {
+                    self.modal = Modal::Edit { idx: None, name: String::new(), email: String::new(), dir: String::new(), err: String::new() };
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Buscar…").desired_width(160.0));
+            });
+        });
+        ui.add_space(10.0);
+
+        if self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Trabalhando…").weak());
+            });
+        }
+        if let Some(e) = &self.error {
+            egui::Frame::new().fill(Color32::from_rgb(0x3a, 0x23, 0x20)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.colored_label(Color32::from_rgb(0xf3, 0xc9, 0xc6), e);
+            });
+            ui.add_space(8.0);
+        }
+
+        let q = self.filter.trim().to_lowercase();
+        // Abertas primeiro (ordem estável); as linhas deslizam até a nova posição.
+        let mut order: Vec<usize> = (0..self.cfg.profiles.len())
+            .filter(|&i| {
+                let p = &self.cfg.profiles[i];
+                q.is_empty() || p.name.to_lowercase().contains(&q) || p.email.to_lowercase().contains(&q)
+            })
+            .collect();
+        order.sort_by_key(|&i| !self.is_active(&self.cfg.profiles[i]));
+        const ROW_H: f32 = 66.0;
+        const STEP: f32 = ROW_H + 8.0;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if order.is_empty() {
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new("Nenhuma conta encontrada.").weak()));
+                return;
+            }
+            let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), order.len() as f32 * STEP), egui::Sense::hover());
+            let mut rows: Vec<(f32, usize)> = vec![];
+            for (pos, &i) in order.iter().enumerate() {
+                let key = claude::profile_key(&self.cfg.profiles[i]);
+                let y = ui.ctx().animate_value_with_time(egui::Id::new(("rowy", &key)), pos as f32 * STEP, 0.35);
+                rows.push((y, i));
+            }
+            // quem está em movimento desenha por cima
+            rows.sort_by(|a, b| (a.0 % STEP).partial_cmp(&(b.0 % STEP)).unwrap_or(std::cmp::Ordering::Equal).reverse());
+            for (y, i) in rows {
+                let p = self.cfg.profiles[i].clone();
+                let key = claude::profile_key(&p);
+                let active = self.is_active(&p);
+                let sess = self.sessions.get(&key).copied().unwrap_or(Session::Unknown);
+                let rect = egui::Rect::from_min_size(area.min + egui::vec2(0.0, y), egui::vec2(area.width(), ROW_H));
+                if let Some(a) = account_row(ui, rect, i, &key, &p, active, sess, self.busy) {
+                    act = Some(a);
+                }
+            }
+        });
+
+        match act {
+            Some(Act::Launch(i)) => {
+                let dir = self.cfg.profiles[i].dir.clone();
+                self.spawn_launch(ui.ctx(), dir);
+            }
+            Some(Act::Edit(i)) => {
+                let p = &self.cfg.profiles[i];
+                self.modal = Modal::Edit {
+                    idx: Some(i),
+                    name: p.name.clone(),
+                    email: p.email.clone(),
+                    dir: p.dir.clone().unwrap_or_default(),
+                    err: String::new(),
+                };
+            }
+            Some(Act::Delete(i)) => self.modal = Modal::Delete { idx: i },
+            None => {}
+        }
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Configurações");
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            if ui.checkbox(&mut self.cfg.close_before_open, "Fechar o Claude aberto antes de trocar de conta").changed() {
+                self.cfg.save();
+            }
+            ui.label(RichText::new("Desligado: abre outra instância sem fechar a atual.").weak().small());
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.label(RichText::new("Executável do Claude Desktop").strong());
+            ui.label(RichText::new(&self.cfg.exe_path).monospace().small().weak());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if button(ui, "Alterar…", Kind::Ghost, true, None).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Executável", &["exe"]).pick_file() {
+                        self.cfg.exe_path = p.to_string_lossy().into_owned();
+                        self.cfg.save();
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancelar").clicked() {
-                            next = Some(Modal::None);
-                        }
-                        if ui.button("Criar").clicked() {
-                            let n = name.trim().to_string();
-                            let d = if dir.trim().is_empty() {
-                                let slug: String = n.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-                                home().join("AppData").join(format!("Claude-{slug}")).to_string_lossy().into_owned()
-                            } else {
-                                dir.trim().to_string()
-                            };
-                            if n.is_empty() {
-                                *err = "Dê um nome para a conta.".into();
-                            } else if self.cfg.profiles.iter().any(|p| p.dir.as_deref().map(norm) == Some(norm(&d))) {
-                                *err = "Já existe uma conta usando essa pasta.".into();
-                            } else if let Err(e) = fs::create_dir_all(&d) {
-                                *err = e.to_string();
-                            } else {
-                                self.cfg.profiles.push(Profile { name: n, dir: Some(d) });
-                                self.cfg.save();
-                                next = Some(Modal::None);
+                }
+                if button(ui, "Restaurar padrão", Kind::Ghost, true, None).clicked() {
+                    self.cfg.exe_path = claude::default_exe();
+                    self.cfg.save();
+                }
+            });
+            if !std::path::Path::new(&self.cfg.exe_path).exists() {
+                ui.colored_label(RED, "Arquivo não encontrado.");
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.label(RichText::new("Importar pastas existentes").strong());
+            ui.label(RichText::new("Procura por AppData\\Claude-* e adiciona as que ainda não estão na lista.").weak().small());
+            ui.add_space(4.0);
+            if button(ui, "Procurar agora", Kind::Ghost, true, None).clicked() {
+                let mut added = 0;
+                for p in claude::scan_existing() {
+                    let k = claude::profile_key(&p);
+                    if !self.cfg.profiles.iter().any(|x| claude::profile_key(x) == k) {
+                        self.cfg.profiles.push(p);
+                        added += 1;
+                    }
+                }
+                self.cfg.save();
+                self.error = Some(format!("{added} conta(s) importada(s)."));
+                self.check_sessions(ui.ctx());
+            }
+        });
+    }
+
+    fn about(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Sobre");
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label("Cada conta é uma pasta de dados separada, aberta com:");
+            ui.label(RichText::new("claude-desktop.exe --user-data-dir=\"<pasta>\"").monospace().small());
+            ui.add_space(6.0);
+            ui.label(RichText::new("A situação da sessão (válida/expirada) é lida do cookie de login guardado na pasta da conta. Com a conta aberta o arquivo fica travado, então o último estado conhecido é mantido.").weak().small());
+        });
+    }
+
+    // ---------- modais ----------
+    fn modals(&mut self, ctx: &egui::Context) {
+        let mut modal = std::mem::replace(&mut self.modal, Modal::None);
+        let mut keep = true;
+        let (esc, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
+        let mut launch: Option<Option<String>> = None;
+
+        match &mut modal {
+            Modal::None => keep = false,
+            Modal::Edit { idx, name, email, dir, err } => {
+                let is_new = idx.is_none();
+                let mut submit = enter;
+                window(ctx, if is_new { "Nova conta" } else { "Editar conta" }).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(RichText::new("Nome").weak());
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).hint_text("Ex.: Trabalho"));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("E-mail (só para você lembrar)").weak());
+                    ui.add(egui::TextEdit::singleline(email).desired_width(f32::INFINITY).hint_text("voce@exemplo.com"));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Pasta de dados").weak());
+                    if is_new {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(dir).desired_width(250.0).hint_text("Padrão: AppData\\Claude-Nome"));
+                            if button(ui, "Escolher…", Kind::Ghost, true, None).clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                    *dir = p.to_string_lossy().into_owned();
+                                }
                             }
+                        });
+                    } else {
+                        ui.label(RichText::new(if dir.is_empty() { "(pasta padrão do Claude)" } else { dir.as_str() }).monospace().small());
+                    }
+                    if !err.is_empty() {
+                        ui.add_space(4.0);
+                        ui.colored_label(RED, err.as_str());
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, "Salvar", Kind::Accent, true, None).clicked() {
+                            submit = true;
+                        }
+                        if button(ui, "Cancelar", Kind::Ghost, true, None).clicked() {
+                            keep = false;
+                        }
+                        if !is_new {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if button(ui, "Entrar de novo", Kind::Ghost, !self.busy, None)
+                                    .on_hover_text("Abre o Claude com esta conta para você fazer login outra vez")
+                                    .clicked()
+                                {
+                                    launch = Some(self.cfg.profiles[idx.unwrap()].dir.clone());
+                                    keep = false;
+                                }
+                            });
                         }
                     });
                 });
-            }
-            Modal::Rename { idx, name } => {
-                egui::Window::new("Renomear conta").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                    ui.text_edit_singleline(name).request_focus();
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancelar").clicked() {
-                            next = Some(Modal::None);
-                        }
-                        if ui.button("Salvar").clicked() && !name.trim().is_empty() {
-                            self.cfg.profiles[*idx].name = name.trim().to_string();
+                if submit && keep {
+                    let n = name.trim().to_string();
+                    if n.is_empty() {
+                        *err = "Dê um nome para a conta.".into();
+                    } else if let Some(i) = *idx {
+                        let p = &mut self.cfg.profiles[i];
+                        p.name = n;
+                        p.email = email.trim().to_string();
+                        self.cfg.save();
+                        keep = false;
+                    } else {
+                        let d = if dir.trim().is_empty() { claude::default_dir_for(&n) } else { dir.trim().to_string() };
+                        let nd = claude::norm(&d);
+                        if self.cfg.profiles.iter().any(|p| p.dir.as_deref().map(claude::norm) == Some(nd.clone())) {
+                            *err = "Já existe uma conta usando essa pasta.".into();
+                        } else if let Err(e) = std::fs::create_dir_all(&d) {
+                            *err = e.to_string();
+                        } else {
+                            self.cfg.profiles.push(Profile { name: n, email: email.trim().to_string(), dir: Some(d) });
                             self.cfg.save();
-                            next = Some(Modal::None);
+                            self.check_sessions(ctx);
+                            keep = false;
                         }
-                    });
-                });
+                    }
+                }
             }
-            Modal::Remove { idx } => {
-                egui::Window::new("Remover conta").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                    ui.label(format!("Remover \"{}\" da lista?\nA pasta e os dados NÃO serão apagados.", self.cfg.profiles[*idx].name));
+            Modal::Delete { idx } => {
+                let name = self.cfg.profiles[*idx].name.clone();
+                window(ctx, "Remover conta").show(ctx, |ui| {
+                    ui.label(format!("Remover \"{name}\" da lista?"));
+                    ui.label(RichText::new("A pasta e os dados (login, histórico) NÃO são apagados.").weak().small());
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Cancelar").clicked() {
-                            next = Some(Modal::None);
-                        }
-                        if ui.button("Remover").clicked() {
+                        if button(ui, "Remover", Kind::Danger, true, None).clicked() || enter {
                             self.cfg.profiles.remove(*idx);
                             self.cfg.save();
-                            next = Some(Modal::None);
+                            keep = false;
+                        }
+                        if button(ui, "Cancelar", Kind::Ghost, true, None).clicked() {
+                            keep = false;
                         }
                     });
                 });
             }
         }
-        if let Some(m) = next {
-            self.modal = m;
+        if esc {
+            keep = false;
+        }
+        if keep {
+            self.modal = modal;
+        }
+        if let Some(d) = launch {
+            self.spawn_launch(ctx, d);
         }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if let Ok(r) = self.rx.try_recv() {
-            self.busy = false;
-            if let Err(e) = r {
-                self.status = Some((e, true));
-            }
-            self.running = running_dirs(&mut self.sys);
-        }
-        if self.last_scan.elapsed() > Duration::from_secs(3) && !self.busy {
-            self.running = running_dirs(&mut self.sys);
-            self.last_scan = Instant::now();
-        }
-        ctx.request_repaint_after(Duration::from_secs(3));
+        self.poll(ctx);
+        let modal_open = !matches!(self.modal, Modal::None);
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.heading("Claude Accounts");
-                    ui.label(RichText::new("Abra o Claude Desktop com a conta que quiser.").weak());
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let add = egui::Button::new(RichText::new("+ Nova conta").color(Color32::from_rgb(0x1a, 0x18, 0x14)).strong()).fill(ACCENT);
-                    if ui.add(add).clicked() {
-                        self.modal = Modal::New { name: String::new(), dir: String::new(), err: String::new() };
-                    }
-                    if ui.add_enabled(!self.busy, egui::Button::new("Fechar Claude")).clicked() {
-                        self.spawn_close(ctx);
-                    }
-                });
+        egui::SidePanel::left("nav")
+            .exact_width(200.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(Margin::same(14)))
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| self.sidebar(ui));
             });
-            ui.add_space(8.0);
-        });
 
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.cfg.close_before_open, "Fechar o Claude aberto antes de trocar");
-                if ui.small_button("alterar exe").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Executável", &["exe"]).pick_file() {
-                        self.cfg.exe_path = p.to_string_lossy().into_owned();
-                    }
-                }
-                ui.label(RichText::new(&self.cfg.exe_path).monospace().small().weak());
-            });
-            self.cfg.save_if_changed();
-            ui.add_space(6.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Trabalhando…");
-                });
-            }
-            if let Some((msg, err)) = &self.status {
-                ui.colored_label(if *err { Color32::LIGHT_RED } else { OK }, msg);
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for i in 0..self.cfg.profiles.len() {
-                        self.card(ui, i);
-                    }
-                });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.add_enabled_ui(!modal_open, |ui| match self.nav {
+                Nav::Accounts => self.accounts(ui),
+                Nav::Settings => self.settings(ui),
+                Nav::About => self.about(ui),
             });
         });
 
@@ -429,24 +468,10 @@ impl eframe::App for App {
     }
 }
 
-impl Config {
-    /// Persiste mudanças feitas direto pelos widgets (checkbox / exe).
-    fn save_if_changed(&self) {
-        if let Ok(s) = fs::read_to_string(config_path()) {
-            if let Ok(old) = serde_json::from_str::<Config>(&s) {
-                if old.close_before_open == self.close_before_open && old.exe_path == self.exe_path {
-                    return;
-                }
-            }
-        }
-        self.save();
-    }
-}
-
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([860.0, 560.0]).with_min_inner_size([420.0, 320.0]).with_title("Claude Accounts"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([940.0, 600.0]).with_min_inner_size([700.0, 420.0]).with_title("Claude Accounts"),
         ..Default::default()
     };
-    eframe::run_native("Claude Accounts", opts, Box::new(|_| Ok(Box::new(App::new()))))
+    eframe::run_native("Claude Accounts", opts, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
 }
