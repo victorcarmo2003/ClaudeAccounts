@@ -396,7 +396,7 @@ impl App {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.label(RichText::new("Histórico do Code").strong());
-                        ui.add(egui::Label::new(RichText::new("Copia as conversas que a outra conta ainda não tem. Nada é sobrescrito e é feito um backup antes. A conta que recebe precisa ser reiniciada.").weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
+                        ui.add(egui::Label::new(RichText::new("Fork: copia as conversas que faltam (cada conta fica com a sua lista, sem sobrescrever; backup antes). Sync: as duas contas passam a usar a MESMA pasta, sempre em dia. Reinicie a conta depois.").weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
                         let others: Vec<usize> = (0..self.cfg.profiles.len()).filter(|&j| j != i).collect();
                         if others.is_empty() {
                             ui.label(RichText::new("Crie outra conta para compartilhar.").weak().small());
@@ -417,13 +417,39 @@ impl App {
                             let (mn, on) = (me.name.clone(), other.name.clone());
                             let mut res = None;
                             ui.horizontal(|ui| {
-                                if button(ui, "Enviar para ela", Kind::Ghost, true, None).on_hover_text("Copia do histórico desta conta para a selecionada").clicked() {
+                                if button(ui, "Fork → ela", Kind::Ghost, true, None).on_hover_text("Fork: copia as conversas desta conta que faltam na selecionada").clicked() {
                                     res = Some((claude::share_history(&md, &od, &on), on.clone()));
                                 }
-                                if button(ui, "Receber dela", Kind::Ghost, true, None).on_hover_text("Copia do histórico da selecionada para esta conta").clicked() {
+                                if button(ui, "Fork ← dela", Kind::Ghost, true, None).on_hover_text("Fork: copia as conversas da selecionada que faltam nesta conta").clicked() {
                                     res = Some((claude::share_history(&od, &md, &mn), mn.clone()));
                                 }
                             });
+                            let linked = claude::is_linked(&md);
+                            let open_any = self.is_active(me) || self.is_active(other);
+                            let mut lres = None;
+                            ui.horizontal(|ui| {
+                                if button(ui, "Sync com ela", Kind::Accent, !open_any && !linked, None)
+                                    .on_hover_text("Sync: esta conta passa a usar a MESMA pasta de sessões da selecionada (junction), sem atraso entre as duas")
+                                    .clicked()
+                                {
+                                    lres = Some(claude::link_history(&od, &md, &mn));
+                                }
+                                if linked && button(ui, "Desfazer sync", Kind::Ghost, !open_any, None).clicked() {
+                                    lres = Some(claude::unlink_history(&md));
+                                }
+                            });
+                            if linked {
+                                ui.label(RichText::new("Sync ativo: esta conta compartilha a pasta de sessões com outra.").color(GREEN).small());
+                            }
+                            if open_any {
+                                ui.label(RichText::new("Feche as duas contas para ativar ou desfazer o sync.").weak().small());
+                            }
+                            if let Some(r) = lres {
+                                *msg = Some(match r {
+                                    Ok(t) => (t, true),
+                                    Err(e) => (e, false),
+                                });
+                            }
                             if let Some((r, target)) = res {
                                 *msg = Some(match r {
                                     Ok(r) if r.copied == 0 => (format!("Nada novo: {target} já tem as {} conversa(s).", r.already), true),

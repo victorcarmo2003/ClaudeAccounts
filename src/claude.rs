@@ -271,15 +271,22 @@ fn local_files(d: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `<dados>\claude-code-sessions\<conta>\<org>` com mais sessões (desempate: mais recente).
-fn best_sessions_dir(data: &Path) -> Option<PathBuf> {
-    let mut cands = vec![];
-    for acc in fs::read_dir(data.join("claude-code-sessions")).ok()?.flatten() {
-        if let Ok(orgs) = fs::read_dir(acc.path()) {
-            cands.extend(orgs.flatten().map(|o| o.path()).filter(|p| p.is_dir()));
+/// Todas as pastas `<dados>\claude-code-sessions\<conta>\<org>`.
+fn sessions_dirs(data: &Path) -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Ok(rd) = fs::read_dir(data.join("claude-code-sessions")) {
+        for acc in rd.flatten() {
+            if let Ok(orgs) = fs::read_dir(acc.path()) {
+                v.extend(orgs.flatten().map(|o| o.path()).filter(|p| p.is_dir()));
+            }
         }
     }
-    cands.into_iter().max_by_key(|d| {
+    v
+}
+
+/// A pasta com mais sessões (desempate: mais recente).
+fn best_sessions_dir(data: &Path) -> Option<PathBuf> {
+    sessions_dirs(data).into_iter().max_by_key(|d| {
         let m = fs::metadata(d).and_then(|m| m.modified()).ok();
         (local_files(d).len(), m)
     })
@@ -307,4 +314,138 @@ pub fn share_history(from: &Path, to: &Path, to_name: &str) -> Result<ShareRepor
         fs::copy(f, dst.join(f.file_name().unwrap())).map_err(|e| e.to_string())?;
     }
     Ok(ShareReport { copied: missing.len(), already, backup: Some(backup) })
+}
+
+// ---------------- pasta de sessões compartilhada (junction) ----------------
+
+/// No Windows, `is_symlink` também vale para junctions.
+fn is_junction(p: &Path) -> bool {
+    fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+}
+
+/// Esta conta usa a pasta de sessões de outra via junction?
+pub fn is_linked(data: &Path) -> bool {
+    sessions_dirs(data).iter().any(|d| is_junction(d))
+}
+
+fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)?.flatten() {
+        let t = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_dir_all(&e.path(), &t)?;
+        } else {
+            fs::copy(e.path(), t)?;
+        }
+    }
+    Ok(())
+}
+
+fn backup_dir(name: &str, tag: &str) -> PathBuf {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let slug: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    config_path().parent().unwrap().join("backups").join(format!("{secs}-{tag}-{slug}"))
+}
+
+fn mklink_junction(link: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("cmd")
+        .raw_arg(format!("/C mklink /J \"{}\" \"{}\"", link.display(), target.display()))
+        .creation_flags(0x0800_0000) // sem janela de console
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// Faz a conta `to` usar a MESMA pasta de sessões da conta `from` (junction).
+/// Antes: backup completo da pasta de `to` e mescla do que só ela tinha. Feche as duas contas.
+pub fn link_history(from: &Path, to: &Path, to_name: &str) -> Result<String, String> {
+    let src = best_sessions_dir(from).ok_or("A conta escolhida ainda não tem pasta de sessões do Code.")?;
+    let dst = best_sessions_dir(to).ok_or("Esta conta ainda não tem pasta de sessões. Abra-a e faça login uma vez.")?;
+    if is_junction(&dst) {
+        return Err("Esta conta já usa uma pasta compartilhada. Desfaça o sync antes.".into());
+    }
+    if is_junction(&src) {
+        return Err("A conta escolhida já usa a pasta de outra. Desfaça o sync dela antes.".into());
+    }
+    let backup = backup_dir(to_name, "link");
+    copy_dir_all(&dst, &backup).map_err(|e| format!("Falha no backup: {e}"))?;
+    let mut merged = 0;
+    for f in local_files(&dst) {
+        let t = src.join(f.file_name().unwrap());
+        if !t.exists() && fs::copy(&f, &t).is_ok() {
+            merged += 1;
+        }
+    }
+    fs::remove_dir_all(&dst).map_err(|e| format!("Não consegui trocar a pasta (conta aberta?): {e}"))?;
+    if let Err(e) = mklink_junction(&dst, &src) {
+        let _ = copy_dir_all(&backup, &dst); // desfaz
+        return Err(format!("Não consegui criar o sync: {e}"));
+    }
+    Ok(format!(
+        "Pronto: {to_name} agora usa a mesma pasta de sessões ({merged} conversa(s) exclusivas dela foram mescladas). Backup: {}. Reinicie a conta.",
+        backup.display()
+    ))
+}
+
+/// Desfaz a junction: remove o link e deixa uma cópia real das conversas na conta.
+pub fn unlink_history(data: &Path) -> Result<String, String> {
+    let link = sessions_dirs(data).into_iter().find(|d| is_junction(d)).ok_or("Esta conta não está usando pasta compartilhada.")?;
+    let target = fs::read_link(&link).map_err(|e| e.to_string())?;
+    fs::remove_dir(&link).map_err(|e| format!("Não consegui desfazer o sync (conta aberta?): {e}"))?;
+    fs::create_dir_all(&link).map_err(|e| e.to_string())?;
+    let mut n = 0;
+    for f in local_files(&target) {
+        if fs::copy(&f, link.join(f.file_name().unwrap())).is_ok() {
+            n += 1;
+        }
+    }
+    Ok(format!("Sync desfeito. {n} conversa(s) copiadas de volta para esta conta. Reinicie a conta."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(root: &Path, name: &str, files: &[&str]) -> PathBuf {
+        let d = root.join(name);
+        let s = d.join("claude-code-sessions").join("acc").join("org");
+        fs::create_dir_all(&s).unwrap();
+        for f in files {
+            fs::write(s.join(f), "{}").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn fork_then_sync_roundtrip() {
+        let root = env::temp_dir().join(format!("ca-test-{}", std::process::id()));
+        let a = mk(&root, "a", &["local_1.json", "local_2.json"]);
+        let b = mk(&root, "b", &["local_3.json"]);
+
+        // fork a -> b: copia só o que falta
+        let r = share_history(&a, &b, "b-test").unwrap();
+        assert_eq!(r.copied, 2);
+        assert_eq!(share_history(&a, &b, "b-test").unwrap().copied, 0);
+
+        // sync: b passa a usar a pasta de a (mescla local_3 em a)
+        link_history(&a, &b, "b-test").unwrap();
+        assert!(is_linked(&b) && !is_linked(&a));
+        let sa = best_sessions_dir(&a).unwrap();
+        assert!(sa.join("local_3.json").exists());
+        // escrita em a aparece em b
+        fs::write(sa.join("local_9.json"), "{}").unwrap();
+        assert!(best_sessions_dir(&b).unwrap().join("local_9.json").exists());
+
+        // desfaz: b volta a ter pasta real com as conversas
+        unlink_history(&b).unwrap();
+        assert!(!is_linked(&b));
+        assert!(best_sessions_dir(&b).unwrap().join("local_9.json").exists());
+        assert!(sa.join("local_9.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
