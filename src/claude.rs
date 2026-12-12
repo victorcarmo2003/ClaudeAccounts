@@ -16,6 +16,17 @@ pub struct Profile {
     pub email: String,
     /// None = pasta padrão do Claude (sem a flag).
     pub dir: Option<String>,
+    /// Histórico a puxar assim que a conta tiver feito login (a pasta de sessões só existe depois).
+    #[serde(default)]
+    pub pending: Option<Pending>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Pending {
+    /// 1 = Fork (copiar), 2 = Sync (junction).
+    pub mode: u8,
+    /// `profile_key` da conta de origem.
+    pub from: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,7 +71,7 @@ pub fn scan_existing() -> Vec<Profile> {
             let n = e.file_name().to_string_lossy().into_owned();
             if let Some(rest) = n.strip_prefix("Claude-") {
                 if e.path().is_dir() && !rest.is_empty() {
-                    out.push(Profile { name: rest.to_string(), email: String::new(), dir: Some(e.path().to_string_lossy().into_owned()) });
+                    out.push(Profile { name: rest.to_string(), email: String::new(), dir: Some(e.path().to_string_lossy().into_owned()), pending: None });
                 }
             }
         }
@@ -75,13 +86,13 @@ impl Config {
                 return c;
             }
         }
-        let mut profiles = vec![Profile { name: "Padrão".into(), email: String::new(), dir: None }];
+        let mut profiles = vec![Profile { name: "Padrão".into(), email: String::new(), dir: None, pending: None }];
         profiles.extend(scan_existing());
         // Exemplo pronto para quem está começando: AppData\Claude-Work.
         if !profiles.iter().any(|p| p.name.eq_ignore_ascii_case("work")) {
             let d = default_dir_for("Work");
             if fs::create_dir_all(&d).is_ok() {
-                profiles.push(Profile { name: "Work".into(), email: String::new(), dir: Some(d) });
+                profiles.push(Profile { name: "Work".into(), email: String::new(), dir: Some(d), pending: None });
             }
         }
         let c = Config { exe_path: default_exe(), close_before_open: true, profiles };
@@ -251,6 +262,7 @@ fn fxhash(s: &str) -> u64 {
 
 // ---------------- histórico do Code ----------------
 
+#[allow(dead_code)]
 pub struct ShareReport {
     pub copied: usize,
     pub already: usize,
@@ -284,6 +296,11 @@ fn sessions_dirs(data: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// A conta já tem pasta de sessões do Code (existe depois do primeiro login)?
+pub fn has_sessions(data: &Path) -> bool {
+    best_sessions_dir(data).is_some()
+}
+
 /// A pasta com mais sessões (desempate: mais recente).
 fn best_sessions_dir(data: &Path) -> Option<PathBuf> {
     sessions_dirs(data).into_iter().max_by_key(|d| {
@@ -294,24 +311,34 @@ fn best_sessions_dir(data: &Path) -> Option<PathBuf> {
 
 /// Copia para `to` as conversas do Code de `from` que `to` ainda não tem (nunca sobrescreve).
 /// Faz backup dos descritores de `to` antes. A conta de destino precisa reiniciar.
-pub fn share_history(from: &Path, to: &Path, to_name: &str) -> Result<ShareReport, String> {
+pub fn share_history(from: &Path, to: &Path, to_name: &str, step: &mut dyn FnMut(&str)) -> Result<ShareReport, String> {
+    step("Localizando históricos");
     let src = best_sessions_dir(from).ok_or("A conta de origem ainda não tem histórico do Code.")?;
     let dst = best_sessions_dir(to).ok_or("A conta de destino ainda não tem pasta de sessões. Abra-a e faça login uma vez.")?;
+    step("Comparando conversas");
     let src_files = local_files(&src);
     let missing: Vec<&PathBuf> = src_files.iter().filter(|f| !dst.join(f.file_name().unwrap()).exists()).collect();
     let already = src_files.len() - missing.len();
     if missing.is_empty() {
         return Ok(ShareReport { copied: 0, already, backup: None });
     }
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let slug: String = to_name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    let backup = config_path().parent().unwrap().join("backups").join(format!("{secs}-{slug}"));
+    step("Fazendo backup");
+    let backup = backup_dir(to_name, "fork");
     fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
     for f in local_files(&dst) {
         fs::copy(&f, backup.join(f.file_name().unwrap())).map_err(|e| e.to_string())?;
     }
+    step("Copiando conversas");
     for f in &missing {
         fs::copy(f, dst.join(f.file_name().unwrap())).map_err(|e| e.to_string())?;
+    }
+    step("Verificando integridade");
+    for f in &missing {
+        let d = dst.join(f.file_name().unwrap());
+        let ok = fs::metadata(&d).map(|m| m.len()).ok() == fs::metadata(f).map(|m| m.len()).ok();
+        if !ok {
+            return Err(format!("Arquivo copiado com tamanho diferente: {}", d.display()));
+        }
     }
     Ok(ShareReport { copied: missing.len(), already, backup: Some(backup) })
 }
@@ -363,7 +390,8 @@ fn mklink_junction(link: &Path, target: &Path) -> Result<(), String> {
 
 /// Faz a conta `to` usar a MESMA pasta de sessões da conta `from` (junction).
 /// Antes: backup completo da pasta de `to` e mescla do que só ela tinha. Feche as duas contas.
-pub fn link_history(from: &Path, to: &Path, to_name: &str) -> Result<String, String> {
+pub fn link_history(from: &Path, to: &Path, to_name: &str, step: &mut dyn FnMut(&str)) -> Result<String, String> {
+    step("Localizando históricos");
     let src = best_sessions_dir(from).ok_or("A conta escolhida ainda não tem pasta de sessões do Code.")?;
     let dst = best_sessions_dir(to).ok_or("Esta conta ainda não tem pasta de sessões. Abra-a e faça login uma vez.")?;
     if is_junction(&dst) {
@@ -372,8 +400,10 @@ pub fn link_history(from: &Path, to: &Path, to_name: &str) -> Result<String, Str
     if is_junction(&src) {
         return Err("A conta escolhida já usa a pasta de outra. Desfaça o sync dela antes.".into());
     }
+    step("Fazendo backup");
     let backup = backup_dir(to_name, "link");
     copy_dir_all(&dst, &backup).map_err(|e| format!("Falha no backup: {e}"))?;
+    step("Mesclando históricos");
     let mut merged = 0;
     for f in local_files(&dst) {
         let t = src.join(f.file_name().unwrap());
@@ -381,10 +411,16 @@ pub fn link_history(from: &Path, to: &Path, to_name: &str) -> Result<String, Str
             merged += 1;
         }
     }
+    step("Criando junction");
     fs::remove_dir_all(&dst).map_err(|e| format!("Não consegui trocar a pasta (conta aberta?): {e}"))?;
     if let Err(e) = mklink_junction(&dst, &src) {
         let _ = copy_dir_all(&backup, &dst); // desfaz
         return Err(format!("Não consegui criar o sync: {e}"));
+    }
+    step("Verificando integridade");
+    let same = fs::read_link(&dst).map(|t| norm(&t.to_string_lossy()) == norm(&src.to_string_lossy())).unwrap_or(false);
+    if !is_junction(&dst) || !same || local_files(&dst).len() != local_files(&src).len() {
+        return Err("A verificação falhou: o link não ficou como esperado. Restaure pelo backup se precisar.".into());
     }
     Ok(format!(
         "Pronto: {to_name} agora usa a mesma pasta de sessões ({merged} conversa(s) exclusivas dela foram mescladas). Backup: {}. Reinicie a conta.",
@@ -393,16 +429,22 @@ pub fn link_history(from: &Path, to: &Path, to_name: &str) -> Result<String, Str
 }
 
 /// Desfaz a junction: remove o link e deixa uma cópia real das conversas na conta.
-pub fn unlink_history(data: &Path) -> Result<String, String> {
+pub fn unlink_history(data: &Path, step: &mut dyn FnMut(&str)) -> Result<String, String> {
+    step("Removendo junction");
     let link = sessions_dirs(data).into_iter().find(|d| is_junction(d)).ok_or("Esta conta não está usando pasta compartilhada.")?;
     let target = fs::read_link(&link).map_err(|e| e.to_string())?;
     fs::remove_dir(&link).map_err(|e| format!("Não consegui desfazer o sync (conta aberta?): {e}"))?;
+    step("Restaurando conversas");
     fs::create_dir_all(&link).map_err(|e| e.to_string())?;
     let mut n = 0;
     for f in local_files(&target) {
         if fs::copy(&f, link.join(f.file_name().unwrap())).is_ok() {
             n += 1;
         }
+    }
+    step("Verificando integridade");
+    if is_junction(&link) || local_files(&link).len() != local_files(&target).len() || n == 0 && !local_files(&target).is_empty() {
+        return Err("A verificação falhou ao restaurar as conversas.".into());
     }
     Ok(format!("Sync desfeito. {n} conversa(s) copiadas de volta para esta conta. Reinicie a conta."))
 }
@@ -428,12 +470,12 @@ mod tests {
         let b = mk(&root, "b", &["local_3.json"]);
 
         // fork a -> b: copia só o que falta
-        let r = share_history(&a, &b, "b-test").unwrap();
+        let r = share_history(&a, &b, "b-test", &mut |_| {}).unwrap();
         assert_eq!(r.copied, 2);
-        assert_eq!(share_history(&a, &b, "b-test").unwrap().copied, 0);
+        assert_eq!(share_history(&a, &b, "b-test", &mut |_| {}).unwrap().copied, 0);
 
         // sync: b passa a usar a pasta de a (mescla local_3 em a)
-        link_history(&a, &b, "b-test").unwrap();
+        link_history(&a, &b, "b-test", &mut |_| {}).unwrap();
         assert!(is_linked(&b) && !is_linked(&a));
         let sa = best_sessions_dir(&a).unwrap();
         assert!(sa.join("local_3.json").exists());
@@ -442,7 +484,7 @@ mod tests {
         assert!(best_sessions_dir(&b).unwrap().join("local_9.json").exists());
 
         // desfaz: b volta a ter pasta real com as conversas
-        unlink_history(&b).unwrap();
+        unlink_history(&b, &mut |_| {}).unwrap();
         assert!(!is_linked(&b));
         assert!(best_sessions_dir(&b).unwrap().join("local_9.json").exists());
         assert!(sa.join("local_9.json").exists());

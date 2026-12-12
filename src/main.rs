@@ -9,6 +9,7 @@ use claude::{Config, Profile, Session};
 use eframe::egui::{self, Color32, Margin, RichText};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -25,8 +26,21 @@ enum Nav {
 enum Modal {
     None,
     /// idx = None → nova conta.
-    Edit { idx: Option<usize>, name: String, email: String, dir: String, err: String, share: Option<usize>, msg: Option<(String, bool)> },
+    Edit { idx: Option<usize>, name: String, email: String, dir: String, err: String, share: Option<usize>, mode: usize, was_linked: bool },
     Delete { idx: usize },
+    /// Executando fork/sync com etapas visíveis.
+    Progress { title: String, steps: Vec<String>, rx: mpsc::Receiver<Prog>, result: Option<Result<String, String>> },
+}
+
+enum Prog {
+    Step(String),
+    Done(Result<String, String>),
+}
+
+enum Job {
+    Fork { from: PathBuf, to: PathBuf, name: String },
+    Sync { from: PathBuf, to: PathBuf, name: String },
+    Unsync { data: PathBuf },
 }
 
 enum Act {
@@ -42,10 +56,12 @@ struct App {
     sessions: HashMap<String, Session>,
     last_scan: Instant,
     last_session_scan: Instant,
+    last_pending: Instant,
     nav: Nav,
     filter: String,
     modal: Modal,
     error: Option<String>,
+    notice: Option<String>,
     busy: bool,
     rx: mpsc::Receiver<Result<(), String>>,
     tx: mpsc::Sender<Result<(), String>>,
@@ -76,10 +92,12 @@ impl App {
             sessions: HashMap::new(),
             last_scan: Instant::now(),
             last_session_scan: Instant::now(),
+            last_pending: Instant::now(),
             nav: Nav::Accounts,
             filter: String::new(),
             modal: Modal::None,
             error: None,
+            notice: None,
             busy: false,
             rx,
             tx,
@@ -202,7 +220,7 @@ impl App {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if button(ui, "+ Nova conta", Kind::Accent, true, None).clicked() {
-                    self.modal = Modal::Edit { idx: None, name: String::new(), email: String::new(), dir: String::new(), err: String::new(), share: None, msg: None };
+                    self.modal = Modal::Edit { idx: None, name: String::new(), email: String::new(), dir: String::new(), err: String::new(), share: None, mode: 0, was_linked: false };
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Buscar…").desired_width(160.0));
             });
@@ -214,6 +232,12 @@ impl App {
                 ui.spinner();
                 ui.label(RichText::new("Trabalhando…").weak());
             });
+        }
+        if let Some(n) = &self.notice {
+            egui::Frame::new().fill(Color32::from_rgb(0x20, 0x30, 0x1f)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.colored_label(Color32::from_rgb(0xcf, 0xe8, 0xd0), n);
+            });
+            ui.add_space(8.0);
         }
         if let Some(e) = &self.error {
             egui::Frame::new().fill(Color32::from_rgb(0x3a, 0x23, 0x20)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -267,14 +291,22 @@ impl App {
             }
             Some(Act::Edit(i)) => {
                 let p = &self.cfg.profiles[i];
+                let was_linked = claude::is_linked(&claude::data_dir(p));
+                let first_other = (0..self.cfg.profiles.len()).find(|&j| j != i);
+                let (share, mode) = match (&p.pending, was_linked) {
+                    (Some(pd), _) => (self.cfg.profiles.iter().position(|x| claude::profile_key(x) == pd.from), pd.mode as usize),
+                    (None, true) => (first_other, 2),
+                    _ => (None, 0),
+                };
                 self.modal = Modal::Edit {
                     idx: Some(i),
                     name: p.name.clone(),
                     email: p.email.clone(),
                     dir: p.dir.clone().unwrap_or_default(),
                     err: String::new(),
-                    share: None,
-                    msg: None,
+                    share,
+                    mode,
+                    was_linked,
                 };
             }
             Some(Act::Delete(i)) => self.modal = Modal::Delete { idx: i },
@@ -327,7 +359,7 @@ impl App {
                     }
                 }
                 self.cfg.save();
-                self.error = Some(format!("{added} conta(s) importada(s)."));
+                self.notice = Some(format!("{added} conta(s) importada(s)."));
                 self.check_sessions(ui.ctx());
             }
         });
@@ -359,17 +391,117 @@ impl App {
         });
     }
 
+    fn start_job(&mut self, ctx: &egui::Context, title: &str, job: Job) -> Modal {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            let c2 = ctx.clone();
+            let mut step = move |s: &str| {
+                let _ = tx2.send(Prog::Step(s.to_string()));
+                c2.request_repaint();
+                std::thread::sleep(Duration::from_millis(350)); // dá tempo de enxergar cada etapa
+            };
+            let r = match job {
+                Job::Fork { from, to, name } => claude::share_history(&from, &to, &name, &mut step).map(|r| {
+                    if r.copied == 0 {
+                        format!("Nada novo: {name} já tem as {} conversa(s). Nada foi alterado.", r.already)
+                    } else {
+                        format!("{} conversa(s) copiada(s) para {name}. Reinicie {name} para aparecerem.", r.copied)
+                    }
+                }),
+                Job::Sync { from, to, name } => claude::link_history(&from, &to, &name, &mut step),
+                Job::Unsync { data } => claude::unlink_history(&data, &mut step),
+            };
+            let _ = tx.send(Prog::Done(r));
+            ctx.request_repaint();
+        });
+        Modal::Progress { title: title.to_string(), steps: vec![], rx, result: None }
+    }
+
+    /// Aplica a escolha "Puxar histórico" ao salvar. `Ok(None)` = nada a mostrar.
+    fn history_action(&mut self, ctx: &egui::Context, t: usize, mode: usize, share: Option<usize>, was_linked: bool) -> Result<Option<Modal>, String> {
+        let tname = self.cfg.profiles[t].name.clone();
+        let tdata = claude::data_dir(&self.cfg.profiles[t]);
+        let eff = if share.is_none() { 0 } else { mode };
+        if eff == 0 {
+            if was_linked {
+                if self.is_active(&self.cfg.profiles[t]) {
+                    return Err(format!("Feche {tname} para desfazer o sync."));
+                }
+                return Ok(Some(self.start_job(ctx, "Desfazendo sync", Job::Unsync { data: tdata })));
+            }
+            if self.cfg.profiles[t].pending.take().is_some() {
+                self.cfg.save();
+            }
+            return Ok(None);
+        }
+        if was_linked {
+            return if eff == 2 { Ok(None) } else { Err("Esta conta está em Sync. Escolha Nenhum para desfazer antes.".into()) };
+        }
+        let s = share.unwrap();
+        let sname = self.cfg.profiles[s].name.clone();
+        let sdata = claude::data_dir(&self.cfg.profiles[s]);
+        if !claude::has_sessions(&tdata) {
+            self.cfg.profiles[t].pending = Some(claude::Pending { mode: eff as u8, from: claude::profile_key(&self.cfg.profiles[s]) });
+            self.cfg.save();
+            self.notice = Some(format!("Histórico agendado: {tname} vai puxar de {sname} ({}) depois do primeiro login.", if eff == 2 { "Sync" } else { "Fork" }));
+            return Ok(None);
+        }
+        if !claude::has_sessions(&sdata) {
+            return Err(format!("{sname} ainda não tem histórico do Code."));
+        }
+        if eff == 2 {
+            if self.is_active(&self.cfg.profiles[t]) || self.is_active(&self.cfg.profiles[s]) {
+                return Err(format!("Feche as duas contas ({tname} e {sname}) para fazer o Sync."));
+            }
+            self.cfg.profiles[t].pending = None;
+            self.cfg.save();
+            return Ok(Some(self.start_job(ctx, "Ativando sync", Job::Sync { from: sdata, to: tdata, name: tname })));
+        }
+        self.cfg.profiles[t].pending = None;
+        self.cfg.save();
+        Ok(Some(self.start_job(ctx, "Puxando histórico (fork)", Job::Fork { from: sdata, to: tdata, name: tname })))
+    }
+
+    /// Roda o histórico agendado quando a conta já fez login (e, no Sync, as duas estão fechadas).
+    fn apply_pending(&mut self, ctx: &egui::Context) {
+        if !matches!(self.modal, Modal::None) || self.busy {
+            return;
+        }
+        for t in 0..self.cfg.profiles.len() {
+            let Some(pd) = self.cfg.profiles[t].pending.clone() else { continue };
+            let Some(s) = self.cfg.profiles.iter().position(|x| claude::profile_key(x) == pd.from) else {
+                self.cfg.profiles[t].pending = None;
+                self.cfg.save();
+                continue;
+            };
+            if !claude::has_sessions(&claude::data_dir(&self.cfg.profiles[t])) || !claude::has_sessions(&claude::data_dir(&self.cfg.profiles[s])) {
+                continue;
+            }
+            if pd.mode == 2 && (self.is_active(&self.cfg.profiles[t]) || self.is_active(&self.cfg.profiles[s])) {
+                continue;
+            }
+            if let Ok(Some(m)) = self.history_action(ctx, t, pd.mode as usize, Some(s), false) {
+                self.modal = m;
+            }
+            break;
+        }
+    }
+
     // ---------- modais ----------
     fn modals(&mut self, ctx: &egui::Context) {
         let mut modal = std::mem::replace(&mut self.modal, Modal::None);
         let mut keep = true;
         let (esc, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
         let mut launch: Option<Option<String>> = None;
+        let mut next: Option<Modal> = None;
 
         match &mut modal {
             Modal::None => keep = false,
-            Modal::Edit { idx, name, email, dir, err, share, msg } => {
+            Modal::Edit { idx, name, email, dir, err, share, mode, was_linked } => {
                 let is_new = idx.is_none();
+                let others: Vec<usize> = (0..self.cfg.profiles.len()).filter(|&j| Some(j) != *idx).collect();
                 let mut submit = enter;
                 window(ctx, if is_new { "Nova conta" } else { "Editar conta" }).show(ctx, |ui| {
                     ui.set_width(380.0);
@@ -392,79 +524,56 @@ impl App {
                     } else {
                         ui.label(RichText::new(if dir.is_empty() { "(pasta padrão do Claude)" } else { dir.as_str() }).monospace().small());
                     }
-                    if let Some(i) = *idx {
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.label(RichText::new("Histórico do Code").strong());
-                        ui.add(egui::Label::new(RichText::new("Fork: copia as conversas que faltam (cada conta fica com a sua lista, sem sobrescrever; backup antes). Sync: as duas contas passam a usar a MESMA pasta, sempre em dia. Reinicie a conta depois.").weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
-                        let others: Vec<usize> = (0..self.cfg.profiles.len()).filter(|&j| j != i).collect();
-                        if others.is_empty() {
-                            ui.label(RichText::new("Crie outra conta para compartilhar.").weak().small());
-                        } else {
-                            if share.map_or(true, |s| !others.contains(&s)) {
-                                *share = Some(others[0]);
-                            }
-                            let cur = share.unwrap();
-                            egui::ComboBox::from_id_salt("share_with")
-                                .selected_text(self.cfg.profiles[cur].name.clone())
-                                .show_ui(ui, |ui| {
-                                    for &j in &others {
-                                        ui.selectable_value(share, Some(j), self.cfg.profiles[j].name.clone());
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("Puxar histórico do Code").strong());
+                    if others.is_empty() {
+                        ui.label(RichText::new("Crie outra conta para puxar histórico dela.").weak().small());
+                    } else {
+                        let cur = share.map(|j| self.cfg.profiles[j].name.clone()).unwrap_or_else(|| "Nenhum".into());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("De").weak());
+                            egui::ComboBox::from_id_salt("share_from").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                                if ui.selectable_label(share.is_none(), "Nenhum").clicked() {
+                                    *share = None;
+                                    *mode = 0;
+                                }
+                                for &j in &others {
+                                    if ui.selectable_label(*share == Some(j), self.cfg.profiles[j].name.as_str()).clicked() {
+                                        *share = Some(j);
+                                        if *mode == 0 {
+                                            *mode = 1;
+                                        }
                                     }
-                                });
-                            let (me, other) = (&self.cfg.profiles[i], &self.cfg.profiles[cur]);
-                            let (md, od) = (claude::data_dir(me), claude::data_dir(other));
-                            let (mn, on) = (me.name.clone(), other.name.clone());
-                            let mut res = None;
-                            ui.horizontal(|ui| {
-                                if button(ui, "Fork → ela", Kind::Ghost, true, None).on_hover_text("Fork: copia as conversas desta conta que faltam na selecionada").clicked() {
-                                    res = Some((claude::share_history(&md, &od, &on), on.clone()));
-                                }
-                                if button(ui, "Fork ← dela", Kind::Ghost, true, None).on_hover_text("Fork: copia as conversas da selecionada que faltam nesta conta").clicked() {
-                                    res = Some((claude::share_history(&od, &md, &mn), mn.clone()));
                                 }
                             });
-                            let linked = claude::is_linked(&md);
-                            let open_any = self.is_active(me) || self.is_active(other);
-                            let mut lres = None;
-                            ui.horizontal(|ui| {
-                                if button(ui, "Sync com ela", Kind::Accent, !open_any && !linked, None)
-                                    .on_hover_text("Sync: esta conta passa a usar a MESMA pasta de sessões da selecionada (junction), sem atraso entre as duas")
-                                    .clicked()
-                                {
-                                    lres = Some(claude::link_history(&od, &md, &mn));
-                                }
-                                if linked && button(ui, "Desfazer sync", Kind::Ghost, !open_any, None).clicked() {
-                                    lres = Some(claude::unlink_history(&md));
-                                }
-                            });
-                            if linked {
-                                ui.label(RichText::new("Sync ativo: esta conta compartilha a pasta de sessões com outra.").color(GREEN).small());
+                        });
+                        ui.add_space(2.0);
+                        let has_src = share.is_some();
+                        ui.add_enabled_ui(has_src, |ui| segmented(ui, &mut *mode, &["Nenhum", "Fork", "Sync"], egui::Id::new("seg_mode")));
+                        let eff = if has_src { *mode } else { 0 };
+                        let hint = match eff {
+                            1 => "Fork: copia as conversas que faltam. Cada conta fica com a sua lista.",
+                            2 => "Sync: as duas contas usam a MESMA pasta de histórico, sempre em dia. Feche ambas ao salvar.",
+                            _ if *was_linked => "Salvar com Nenhum desfaz o sync (as conversas ficam copiadas nesta conta).",
+                            _ => "Nada será alterado. Fork e Sync só são aplicados ao salvar.",
+                        };
+                        ui.add(egui::Label::new(RichText::new(hint).weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
+                        if eff > 0 && !*was_linked {
+                            let dst_dir = match *idx {
+                                Some(i) => claude::data_dir(&self.cfg.profiles[i]),
+                                None if dir.trim().is_empty() => std::path::PathBuf::from(claude::default_dir_for(name.trim())),
+                                None => std::path::PathBuf::from(dir.trim()),
+                            };
+                            if !claude::has_sessions(&dst_dir) {
+                                ui.add(egui::Label::new(RichText::new("Esta conta ainda não fez login: o histórico será puxado automaticamente depois do primeiro login.").color(AMBER).small()).wrap_mode(egui::TextWrapMode::Wrap));
                             }
-                            if open_any {
-                                ui.label(RichText::new("Feche as duas contas para ativar ou desfazer o sync.").weak().small());
-                            }
-                            if let Some(r) = lres {
-                                *msg = Some(match r {
-                                    Ok(t) => (t, true),
-                                    Err(e) => (e, false),
-                                });
-                            }
-                            if let Some((r, target)) = res {
-                                *msg = Some(match r {
-                                    Ok(r) if r.copied == 0 => (format!("Nada novo: {target} já tem as {} conversa(s).", r.already), true),
-                                    Ok(r) => (format!("{} conversa(s) copiada(s) para {target}. Reinicie {target} para aparecerem. Backup: {}", r.copied, r.backup.map(|b| b.display().to_string()).unwrap_or_default()), true),
-                                    Err(e) => (e, false),
-                                });
-                            }
-                        }
-                        if let Some((t, ok)) = msg {
-                            ui.add(egui::Label::new(RichText::new(t.as_str()).color(if *ok { GREEN } else { RED }).small()).wrap_mode(egui::TextWrapMode::Wrap));
                         }
                     }
                     if !err.is_empty() {
-                        ui.add_space(4.0);
-                        ui.colored_label(RED, err.as_str());
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(err.as_str()).color(RED)).wrap_mode(egui::TextWrapMode::Wrap));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -489,29 +598,82 @@ impl App {
                 });
                 if submit && keep {
                     let n = name.trim().to_string();
-                    if n.is_empty() {
-                        *err = "Dê um nome para a conta.".into();
+                    let target: Result<usize, String> = if n.is_empty() {
+                        Err("Dê um nome para a conta.".into())
                     } else if let Some(i) = *idx {
                         let p = &mut self.cfg.profiles[i];
                         p.name = n;
                         p.email = email.trim().to_string();
                         self.cfg.save();
-                        keep = false;
+                        Ok(i)
                     } else {
                         let d = if dir.trim().is_empty() { claude::default_dir_for(&n) } else { dir.trim().to_string() };
                         let nd = claude::norm(&d);
                         if self.cfg.profiles.iter().any(|p| p.dir.as_deref().map(claude::norm) == Some(nd.clone())) {
-                            *err = "Já existe uma conta usando essa pasta.".into();
+                            Err("Já existe uma conta usando essa pasta.".into())
                         } else if let Err(e) = std::fs::create_dir_all(&d) {
-                            *err = e.to_string();
+                            Err(e.to_string())
                         } else {
-                            self.cfg.profiles.push(Profile { name: n, email: email.trim().to_string(), dir: Some(d) });
+                            self.cfg.profiles.push(Profile { name: n, email: email.trim().to_string(), dir: Some(d), pending: None });
                             self.cfg.save();
                             self.check_sessions(ctx);
-                            keep = false;
+                            Ok(self.cfg.profiles.len() - 1)
                         }
+                    };
+                    match target {
+                        Err(e) => *err = e,
+                        Ok(t) => match self.history_action(ctx, t, *mode, *share, *was_linked) {
+                            Ok(m) => {
+                                next = m;
+                                keep = false;
+                            }
+                            Err(e) if is_new => {
+                                self.error = Some(format!("Conta criada, mas o histórico não foi puxado: {e}"));
+                                keep = false;
+                            }
+                            Err(e) => *err = e,
+                        },
                     }
                 }
+            }
+            Modal::Progress { title, steps, rx, result } => {
+                while let Ok(p) = rx.try_recv() {
+                    match p {
+                        Prog::Step(s) => steps.push(s),
+                        Prog::Done(r) => *result = Some(r),
+                    }
+                }
+                ctx.request_repaint();
+                window(ctx, title.as_str()).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    let n = steps.len();
+                    for (k, s) in steps.iter().enumerate() {
+                        let last = k + 1 == n;
+                        let st = match result {
+                            None if last => StepState::Running,
+                            Some(Err(_)) if last => StepState::Failed,
+                            _ => StepState::Done,
+                        };
+                        step_row(ui, s, st);
+                    }
+                    ui.add_space(8.0);
+                    match result {
+                        None => {
+                            ui.label(RichText::new("Aguarde…").weak());
+                        }
+                        Some(r) => {
+                            let (t, ok) = match r {
+                                Ok(t) => (t.as_str(), true),
+                                Err(e) => (e.as_str(), false),
+                            };
+                            ui.add(egui::Label::new(RichText::new(t).color(if ok { GREEN } else { RED })).wrap_mode(egui::TextWrapMode::Wrap));
+                            ui.add_space(8.0);
+                            if button(ui, "Fechar", Kind::Accent, true, None).clicked() || enter {
+                                keep = false;
+                            }
+                        }
+                    }
+                });
             }
             Modal::Delete { idx } => {
                 let name = self.cfg.profiles[*idx].name.clone();
@@ -532,11 +694,14 @@ impl App {
                 });
             }
         }
-        if esc {
+        if esc && !matches!(&modal, Modal::Progress { result: None, .. }) {
             keep = false;
         }
         if keep {
             self.modal = modal;
+        }
+        if let Some(mm) = next {
+            self.modal = mm;
         }
         if let Some(d) = launch {
             self.spawn_launch(ctx, d);
@@ -548,6 +713,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         tray::hide_if_minimized();
         self.poll(ctx);
+        if self.last_pending.elapsed() > Duration::from_secs(4) {
+            self.last_pending = Instant::now();
+            self.apply_pending(ctx);
+        }
         let modal_open = !matches!(self.modal, Modal::None);
 
         egui::SidePanel::left("nav")

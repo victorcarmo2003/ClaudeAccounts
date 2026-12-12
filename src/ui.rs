@@ -259,3 +259,66 @@ pub fn account_row(ui: &mut Ui, rect: Rect, idx: usize, key: &str, p: &Profile, 
     });
     act
 }
+
+/// Controle segmentado: a pílula laranja desliza até a opção escolhida.
+pub fn segmented(ui: &mut Ui, sel: &mut usize, labels: &[&str], id: Id) {
+    let enabled = ui.is_enabled();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(0x14, 0x12, 0x0f));
+    ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let n = labels.len();
+    let pad = 3.0;
+    let sw = (rect.width() - 2.0 * pad) / n as f32;
+    let pos = ui.ctx().animate_value_with_time(id.with("pos"), *sel as f32, 0.22);
+    let seg = |i: f32| Rect::from_min_size(rect.min + vec2(pad + i * sw, pad), vec2(sw, rect.height() - 2.0 * pad));
+    let pill = seg(pos);
+    ui.painter().rect_filled(pill, CornerRadius::same(8), if enabled { ACCENT } else { ACCENT.gamma_multiply(0.4) });
+    for (i, label) in labels.iter().enumerate() {
+        let r = seg(i as f32);
+        let resp = ui.interact(r, id.with(i), Sense::click());
+        if resp.clicked() {
+            *sel = i;
+        }
+        let near = (1.0 - (pos - i as f32).abs()).clamp(0.0, 1.0);
+        let col = mix(Color32::from_rgb(0xb8, 0xb0, 0xa2), DARK, near);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(14.0), col);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum StepState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// Linha de etapa com spinner / check / x desenhados (sem depender de glifos da fonte).
+pub fn step_row(ui: &mut Ui, text: &str, state: StepState) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+        let c = r.center();
+        match state {
+            StepState::Running => {
+                egui::Spinner::new().size(16.0).color(ACCENT).paint_at(ui, Rect::from_center_size(c, vec2(16.0, 16.0)));
+                ui.ctx().request_repaint();
+            }
+            StepState::Done => {
+                ui.painter().circle_filled(c, 9.0, GREEN.gamma_multiply(0.2));
+                let s = Stroke::new(2.0, GREEN);
+                ui.painter().line_segment([c + vec2(-4.0, 0.5), c + vec2(-1.0, 3.5)], s);
+                ui.painter().line_segment([c + vec2(-1.0, 3.5), c + vec2(4.5, -3.0)], s);
+            }
+            StepState::Failed => {
+                ui.painter().circle_filled(c, 9.0, RED.gamma_multiply(0.2));
+                let s = Stroke::new(2.0, RED);
+                ui.painter().line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], s);
+                ui.painter().line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], s);
+            }
+        }
+        let col = if state == StepState::Running { Color32::from_rgb(0xf0, 0xeb, 0xe2) } else { MUTED };
+        ui.label(RichText::new(text).color(col));
+    });
+}
