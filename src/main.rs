@@ -25,7 +25,7 @@ enum Nav {
 enum Modal {
     None,
     /// idx = None → nova conta.
-    Edit { idx: Option<usize>, name: String, email: String, dir: String, err: String },
+    Edit { idx: Option<usize>, name: String, email: String, dir: String, err: String, share: Option<usize>, msg: Option<(String, bool)> },
     Delete { idx: usize },
 }
 
@@ -202,7 +202,7 @@ impl App {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if button(ui, "+ Nova conta", Kind::Accent, true, None).clicked() {
-                    self.modal = Modal::Edit { idx: None, name: String::new(), email: String::new(), dir: String::new(), err: String::new() };
+                    self.modal = Modal::Edit { idx: None, name: String::new(), email: String::new(), dir: String::new(), err: String::new(), share: None, msg: None };
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Buscar…").desired_width(160.0));
             });
@@ -273,6 +273,8 @@ impl App {
                     email: p.email.clone(),
                     dir: p.dir.clone().unwrap_or_default(),
                     err: String::new(),
+                    share: None,
+                    msg: None,
                 };
             }
             Some(Act::Delete(i)) => self.modal = Modal::Delete { idx: i },
@@ -366,7 +368,7 @@ impl App {
 
         match &mut modal {
             Modal::None => keep = false,
-            Modal::Edit { idx, name, email, dir, err } => {
+            Modal::Edit { idx, name, email, dir, err, share, msg } => {
                 let is_new = idx.is_none();
                 let mut submit = enter;
                 window(ctx, if is_new { "Nova conta" } else { "Editar conta" }).show(ctx, |ui| {
@@ -389,6 +391,50 @@ impl App {
                         });
                     } else {
                         ui.label(RichText::new(if dir.is_empty() { "(pasta padrão do Claude)" } else { dir.as_str() }).monospace().small());
+                    }
+                    if let Some(i) = *idx {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(RichText::new("Histórico do Code").strong());
+                        ui.add(egui::Label::new(RichText::new("Copia as conversas que a outra conta ainda não tem. Nada é sobrescrito e é feito um backup antes. A conta que recebe precisa ser reiniciada.").weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
+                        let others: Vec<usize> = (0..self.cfg.profiles.len()).filter(|&j| j != i).collect();
+                        if others.is_empty() {
+                            ui.label(RichText::new("Crie outra conta para compartilhar.").weak().small());
+                        } else {
+                            if share.map_or(true, |s| !others.contains(&s)) {
+                                *share = Some(others[0]);
+                            }
+                            let cur = share.unwrap();
+                            egui::ComboBox::from_id_salt("share_with")
+                                .selected_text(self.cfg.profiles[cur].name.clone())
+                                .show_ui(ui, |ui| {
+                                    for &j in &others {
+                                        ui.selectable_value(share, Some(j), self.cfg.profiles[j].name.clone());
+                                    }
+                                });
+                            let (me, other) = (&self.cfg.profiles[i], &self.cfg.profiles[cur]);
+                            let (md, od) = (claude::data_dir(me), claude::data_dir(other));
+                            let (mn, on) = (me.name.clone(), other.name.clone());
+                            let mut res = None;
+                            ui.horizontal(|ui| {
+                                if button(ui, "Enviar para ela", Kind::Ghost, true, None).on_hover_text("Copia do histórico desta conta para a selecionada").clicked() {
+                                    res = Some((claude::share_history(&md, &od, &on), on.clone()));
+                                }
+                                if button(ui, "Receber dela", Kind::Ghost, true, None).on_hover_text("Copia do histórico da selecionada para esta conta").clicked() {
+                                    res = Some((claude::share_history(&od, &md, &mn), mn.clone()));
+                                }
+                            });
+                            if let Some((r, target)) = res {
+                                *msg = Some(match r {
+                                    Ok(r) if r.copied == 0 => (format!("Nada novo: {target} já tem as {} conversa(s).", r.already), true),
+                                    Ok(r) => (format!("{} conversa(s) copiada(s) para {target}. Reinicie {target} para aparecerem. Backup: {}", r.copied, r.backup.map(|b| b.display().to_string()).unwrap_or_default()), true),
+                                    Err(e) => (e, false),
+                                });
+                            }
+                        }
+                        if let Some((t, ok)) = msg {
+                            ui.add(egui::Label::new(RichText::new(t.as_str()).color(if *ok { GREEN } else { RED }).small()).wrap_mode(egui::TextWrapMode::Wrap));
+                        }
                     }
                     if !err.is_empty() {
                         ui.add_space(4.0);

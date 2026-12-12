@@ -248,3 +248,63 @@ pub fn check_session(dir: &Path) -> Session {
 fn fxhash(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
+
+// ---------------- histórico do Code ----------------
+
+pub struct ShareReport {
+    pub copied: usize,
+    pub already: usize,
+    pub backup: Option<PathBuf>,
+}
+
+fn local_files(d: &Path) -> Vec<PathBuf> {
+    fs::read_dir(d)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    p.is_file() && n.starts_with("local_") && n.ends_with(".json")
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `<dados>\claude-code-sessions\<conta>\<org>` com mais sessões (desempate: mais recente).
+fn best_sessions_dir(data: &Path) -> Option<PathBuf> {
+    let mut cands = vec![];
+    for acc in fs::read_dir(data.join("claude-code-sessions")).ok()?.flatten() {
+        if let Ok(orgs) = fs::read_dir(acc.path()) {
+            cands.extend(orgs.flatten().map(|o| o.path()).filter(|p| p.is_dir()));
+        }
+    }
+    cands.into_iter().max_by_key(|d| {
+        let m = fs::metadata(d).and_then(|m| m.modified()).ok();
+        (local_files(d).len(), m)
+    })
+}
+
+/// Copia para `to` as conversas do Code de `from` que `to` ainda não tem (nunca sobrescreve).
+/// Faz backup dos descritores de `to` antes. A conta de destino precisa reiniciar.
+pub fn share_history(from: &Path, to: &Path, to_name: &str) -> Result<ShareReport, String> {
+    let src = best_sessions_dir(from).ok_or("A conta de origem ainda não tem histórico do Code.")?;
+    let dst = best_sessions_dir(to).ok_or("A conta de destino ainda não tem pasta de sessões. Abra-a e faça login uma vez.")?;
+    let src_files = local_files(&src);
+    let missing: Vec<&PathBuf> = src_files.iter().filter(|f| !dst.join(f.file_name().unwrap()).exists()).collect();
+    let already = src_files.len() - missing.len();
+    if missing.is_empty() {
+        return Ok(ShareReport { copied: 0, already, backup: None });
+    }
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let slug: String = to_name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let backup = config_path().parent().unwrap().join("backups").join(format!("{secs}-{slug}"));
+    fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
+    for f in local_files(&dst) {
+        fs::copy(&f, backup.join(f.file_name().unwrap())).map_err(|e| e.to_string())?;
+    }
+    for f in &missing {
+        fs::copy(f, dst.join(f.file_name().unwrap())).map_err(|e| e.to_string())?;
+    }
+    Ok(ShareReport { copied: missing.len(), already, backup: Some(backup) })
+}
