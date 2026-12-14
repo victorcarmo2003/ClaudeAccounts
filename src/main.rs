@@ -3,6 +3,7 @@
 
 mod claude;
 mod tray;
+mod updater;
 mod ui;
 
 use claude::{Config, Profile, Session};
@@ -40,7 +41,6 @@ enum Prog {
 enum Job {
     Fork { from: PathBuf, to: PathBuf, name: String },
     Sync { from: PathBuf, to: PathBuf, name: String },
-    Unsync { data: PathBuf },
 }
 
 enum Act {
@@ -57,11 +57,18 @@ struct App {
     last_scan: Instant,
     last_session_scan: Instant,
     last_pending: Instant,
+    last_mirror: Instant,
+    mirroring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     nav: Nav,
     filter: String,
     modal: Modal,
     error: Option<String>,
     notice: Option<String>,
+    update: Option<updater::UpdateInfo>,
+    updating: bool,
+    urx: mpsc::Receiver<Result<Option<updater::UpdateInfo>, String>>,
+    utx: mpsc::Sender<Result<Option<updater::UpdateInfo>, String>>,
+    manual_check: bool,
     busy: bool,
     rx: mpsc::Receiver<Result<(), String>>,
     tx: mpsc::Sender<Result<(), String>>,
@@ -83,6 +90,7 @@ impl App {
         setup_style(ctx);
         let (tx, rx) = mpsc::channel();
         let (stx, srx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
         let mut sys = System::new();
         let running = claude::running_dirs(&mut sys);
         let app = App {
@@ -93,11 +101,18 @@ impl App {
             last_scan: Instant::now(),
             last_session_scan: Instant::now(),
             last_pending: Instant::now(),
+            last_mirror: Instant::now(),
+            mirroring: Default::default(),
             nav: Nav::Accounts,
             filter: String::new(),
             modal: Modal::None,
             error: None,
             notice: None,
+            update: None,
+            updating: false,
+            urx,
+            utx,
+            manual_check: false,
             busy: false,
             rx,
             tx,
@@ -111,6 +126,10 @@ impl App {
             ),
         };
         app.check_sessions(ctx);
+        updater::cleanup_old();
+        if app.cfg.check_updates {
+            app.check_update(ctx);
+        }
         app
     }
 
@@ -124,6 +143,14 @@ impl App {
         std::thread::spawn(move || {
             let out = items.into_iter().map(|(k, d)| (k, claude::check_session(&d))).collect();
             let _ = tx.send(out);
+            ctx.request_repaint();
+        });
+    }
+
+    fn check_update(&self, ctx: &egui::Context) {
+        let (tx, ctx) = (self.utx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check());
             ctx.request_repaint();
         });
     }
@@ -151,11 +178,21 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Ok(r) = self.rx.try_recv() {
             self.busy = false;
+            self.updating = false;
             if let Err(e) = r {
                 self.error = Some(e);
             }
             self.running = claude::running_dirs(&mut self.sys);
             self.check_sessions(ctx);
+        }
+        while let Ok(r) = self.urx.try_recv() {
+            match r {
+                Ok(Some(u)) => self.update = Some(u),
+                Ok(None) if self.manual_check => self.notice = Some(format!("Você já está na versão mais recente (v{}).", updater::CURRENT)),
+                Err(e) if self.manual_check => self.error = Some(e),
+                _ => {}
+            }
+            self.manual_check = false;
         }
         while let Ok(list) = self.srx.try_recv() {
             for (k, s) in list {
@@ -291,11 +328,11 @@ impl App {
             }
             Some(Act::Edit(i)) => {
                 let p = &self.cfg.profiles[i];
-                let was_linked = claude::is_linked(&claude::data_dir(p));
-                let first_other = (0..self.cfg.profiles.len()).find(|&j| j != i);
-                let (share, mode) = match (&p.pending, was_linked) {
+                let partner = self.sync_partner(i);
+                let was_linked = partner.is_some();
+                let (share, mode) = match (&p.pending, partner) {
                     (Some(pd), _) => (self.cfg.profiles.iter().position(|x| claude::profile_key(x) == pd.from), pd.mode as usize),
-                    (None, true) => (first_other, 2),
+                    (None, Some(j)) => (Some(j), 2),
                     _ => (None, 0),
                 };
                 self.modal = Modal::Edit {
@@ -342,6 +379,18 @@ impl App {
             });
             if !std::path::Path::new(&self.cfg.exe_path).exists() {
                 ui.colored_label(RED, "Arquivo não encontrado.");
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.label(RichText::new(format!("Atualizações · v{}", updater::CURRENT)).strong());
+            if ui.checkbox(&mut self.cfg.check_updates, "Verificar atualizações ao abrir").changed() {
+                self.cfg.save();
+            }
+            ui.add_space(4.0);
+            if button(ui, "Verificar agora", Kind::Ghost, !self.manual_check, None).clicked() {
+                self.manual_check = true;
+                self.check_update(ui.ctx());
             }
         });
         ui.add_space(8.0);
@@ -410,13 +459,25 @@ impl App {
                         format!("{} conversa(s) copiada(s) para {name}. Reinicie {name} para aparecerem.", r.copied)
                     }
                 }),
-                Job::Sync { from, to, name } => claude::link_history(&from, &to, &name, &mut step),
-                Job::Unsync { data } => claude::unlink_history(&data, &mut step),
+                Job::Sync { from, to, name } => claude::mirror(&from, &to, &name, true, &mut step).map(|n| {
+                    format!("Sync ativo com {name}: {n} conversa(s) espelhada(s). As duas contas se mantêm em dia enquanto este app estiver aberto (bandeja). Reinicie a conta para ver novas conversas na lista.")
+                }),
             };
             let _ = tx.send(Prog::Done(r));
             ctx.request_repaint();
         });
         Modal::Progress { title: title.to_string(), steps: vec![], rx, result: None }
+    }
+
+    /// Conta com quem `i` está em Sync (nos dois sentidos).
+    fn sync_partner(&self, i: usize) -> Option<usize> {
+        let k = claude::profile_key(&self.cfg.profiles[i]);
+        if let Some(w) = &self.cfg.profiles[i].sync_with {
+            if let Some(j) = self.cfg.profiles.iter().position(|x| &claude::profile_key(x) == w) {
+                return Some(j);
+            }
+        }
+        self.cfg.profiles.iter().position(|x| x.sync_with.as_deref() == Some(k.as_str()))
     }
 
     /// Aplica a escolha "Puxar histórico" ao salvar. `Ok(None)` = nada a mostrar.
@@ -426,10 +487,16 @@ impl App {
         let eff = if share.is_none() { 0 } else { mode };
         if eff == 0 {
             if was_linked {
-                if self.is_active(&self.cfg.profiles[t]) {
-                    return Err(format!("Feche {tname} para desfazer o sync."));
+                let k = claude::profile_key(&self.cfg.profiles[t]);
+                self.cfg.profiles[t].sync_with = None;
+                for p in self.cfg.profiles.iter_mut() {
+                    if p.sync_with.as_deref() == Some(k.as_str()) {
+                        p.sync_with = None;
+                    }
                 }
-                return Ok(Some(self.start_job(ctx, "Desfazendo sync", Job::Unsync { data: tdata })));
+                self.cfg.save();
+                self.notice = Some(format!("Sync de {tname} desativado. As conversas continuam como estão em cada conta."));
+                return Ok(None);
             }
             if self.cfg.profiles[t].pending.take().is_some() {
                 self.cfg.save();
@@ -437,7 +504,7 @@ impl App {
             return Ok(None);
         }
         if was_linked {
-            return if eff == 2 { Ok(None) } else { Err("Esta conta está em Sync. Escolha Nenhum para desfazer antes.".into()) };
+            return if eff == 2 { Ok(None) } else { Err("Esta conta está em Sync. Escolha Nenhum para desativar antes.".into()) };
         }
         let s = share.unwrap();
         let sname = self.cfg.profiles[s].name.clone();
@@ -451,17 +518,45 @@ impl App {
         if !claude::has_sessions(&sdata) {
             return Err(format!("{sname} ainda não tem histórico do Code."));
         }
-        if eff == 2 {
-            if self.is_active(&self.cfg.profiles[t]) || self.is_active(&self.cfg.profiles[s]) {
-                return Err(format!("Feche as duas contas ({tname} e {sname}) para fazer o Sync."));
-            }
-            self.cfg.profiles[t].pending = None;
-            self.cfg.save();
-            return Ok(Some(self.start_job(ctx, "Ativando sync", Job::Sync { from: sdata, to: tdata, name: tname })));
-        }
         self.cfg.profiles[t].pending = None;
+        if eff == 2 {
+            self.cfg.profiles[t].sync_with = Some(claude::profile_key(&self.cfg.profiles[s]));
+            self.cfg.save();
+            return Ok(Some(self.start_job(ctx, "Ativando sync", Job::Sync { from: sdata, to: tdata, name: sname })));
+        }
         self.cfg.save();
         Ok(Some(self.start_job(ctx, "Puxando histórico (fork)", Job::Fork { from: sdata, to: tdata, name: tname })))
+    }
+
+    /// Mantém as contas em Sync em dia (roda em segundo plano, sem travar a interface).
+    fn mirror_tick(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.last_mirror.elapsed() < Duration::from_secs(5) || self.mirroring.load(Ordering::Relaxed) {
+            return;
+        }
+        self.last_mirror = Instant::now();
+        let mut pairs = vec![];
+        for p in &self.cfg.profiles {
+            if let Some(w) = &p.sync_with {
+                if let Some(o) = self.cfg.profiles.iter().find(|x| &claude::profile_key(x) == w) {
+                    let (a, b) = (claude::data_dir(p), claude::data_dir(o));
+                    if claude::has_sessions(&a) && claude::has_sessions(&b) {
+                        pairs.push((a, b, p.name.clone()));
+                    }
+                }
+            }
+        }
+        if pairs.is_empty() {
+            return;
+        }
+        self.mirroring.store(true, Ordering::Relaxed);
+        let flag = self.mirroring.clone();
+        std::thread::spawn(move || {
+            for (a, b, n) in pairs {
+                let _ = claude::mirror(&a, &b, &n, false, &mut |_| {});
+            }
+            flag.store(false, Ordering::Relaxed);
+        });
     }
 
     /// Roda o histórico agendado quando a conta já fez login (e, no Sync, as duas estão fechadas).
@@ -477,9 +572,6 @@ impl App {
                 continue;
             };
             if !claude::has_sessions(&claude::data_dir(&self.cfg.profiles[t])) || !claude::has_sessions(&claude::data_dir(&self.cfg.profiles[s])) {
-                continue;
-            }
-            if pd.mode == 2 && (self.is_active(&self.cfg.profiles[t]) || self.is_active(&self.cfg.profiles[s])) {
                 continue;
             }
             if let Ok(Some(m)) = self.history_action(ctx, t, pd.mode as usize, Some(s), false) {
@@ -555,8 +647,8 @@ impl App {
                         let eff = if has_src { *mode } else { 0 };
                         let hint = match eff {
                             1 => "Fork: copia as conversas que faltam. Cada conta fica com a sua lista.",
-                            2 => "Sync: as duas contas usam a MESMA pasta de histórico, sempre em dia. Feche ambas ao salvar.",
-                            _ if *was_linked => "Salvar com Nenhum desfaz o sync (as conversas ficam copiadas nesta conta).",
+                            2 => "Sync: mantém as duas contas em dia, copiando as conversas nos dois sentidos enquanto este app estiver aberto.",
+                            _ if *was_linked => "Salvar com Nenhum desativa o sync (as conversas continuam em cada conta).",
                             _ => "Nada será alterado. Fork e Sync só são aplicados ao salvar.",
                         };
                         ui.add(egui::Label::new(RichText::new(hint).weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
@@ -614,7 +706,7 @@ impl App {
                         } else if let Err(e) = std::fs::create_dir_all(&d) {
                             Err(e.to_string())
                         } else {
-                            self.cfg.profiles.push(Profile { name: n, email: email.trim().to_string(), dir: Some(d), pending: None });
+                            self.cfg.profiles.push(Profile { name: n, email: email.trim().to_string(), dir: Some(d), pending: None, sync_with: None });
                             self.cfg.save();
                             self.check_sessions(ctx);
                             Ok(self.cfg.profiles.len() - 1)
@@ -713,6 +805,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         tray::hide_if_minimized();
         self.poll(ctx);
+        self.mirror_tick();
         if self.last_pending.elapsed() > Duration::from_secs(4) {
             self.last_pending = Instant::now();
             self.apply_pending(ctx);
@@ -728,6 +821,28 @@ impl eframe::App for App {
             });
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(24))).show(ctx, |ui| {
+            if let Some(u) = self.update.clone() {
+                egui::Frame::new().fill(Color32::from_rgb(0x3a, 0x2a, 0x20)).stroke(egui::Stroke::new(1.0, ACCENT)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Nova versão v{} disponível (você está na v{}).", u.version, updater::CURRENT)).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if button(ui, if self.updating { "Atualizando…" } else { "Atualizar agora" }, Kind::Accent, !self.updating, None).clicked() {
+                                self.updating = true;
+                                let (tx, ctx2) = (self.tx.clone(), ctx.clone());
+                                std::thread::spawn(move || {
+                                    // em caso de sucesso o app reinicia e esta thread nem chega ao send
+                                    let _ = tx.send(updater::download_and_restart(&u).map(|_| ()));
+                                    ctx2.request_repaint();
+                                });
+                            }
+                            if !self.updating && button(ui, "Depois", Kind::Ghost, true, None).clicked() {
+                                self.update = None;
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
             ui.add_enabled_ui(!modal_open, |ui| match self.nav {
                 Nav::Accounts => self.accounts(ui),
                 Nav::Settings => self.settings(ui),

@@ -1,6 +1,6 @@
 [package]
 name = "claude-accounts"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Gerenciador de contas do Claude Desktop via --user-data-dir"
 
@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 rfd = "0.15"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 tray-icon = { version = "0.19", default-features = false }

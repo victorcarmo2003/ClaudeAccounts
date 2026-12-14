@@ -2,16 +2,38 @@
 
 Gerenciador leve (Rust + egui) para alternar entre contas do Claude Desktop usando a flag `--user-data-dir`.
 
-- Lista contas (cada uma com sua pasta de dados) e importa automaticamente `%USERPROFILE%\AppData\Claude-*`.
-- **Abrir**: fecha o Claude Desktop em execução (opcional) e abre com `--user-data-dir="<pasta>"`.
-- Criar, renomear e remover contas (remover não apaga dados). Mostra qual conta está aberta.
-- Só encerra processos do app desktop (`WindowsApps\Claude_*`), nunca o Claude Code CLI.
+## Recursos
 
-## Uso
+- **Contas**: cada conta é uma pasta de dados; o app importa `%USERPROFILE%\AppData\Claude-*` e já vem com a `Claude-Work` de exemplo.
+- **Launch**: fecha o Claude aberto (opcional) e abre com `--user-data-dir="<pasta>"`. Contas abertas ficam no topo.
+- **Sessão**: mostra se o login da conta está válido, expirando ou expirado (lido do cookie da pasta da conta).
+- **Puxar histórico do Code** (ao salvar o popup de uma conta):
+  - **Fork**: copia as conversas que faltam, uma vez (com backup).
+  - **Sync**: espelha os `local_*.json` entre as duas contas nos dois sentidos enquanto o app está aberto. *(Não usa junction: o Claude Desktop recusa pastas de sessão com link.)*
+- **Bandeja**: minimizar esconde na bandeja do Windows; duplo clique reabre.
+- **Atualização automática**: verifica o GitHub Releases ao abrir e atualiza com um clique.
+
+## Instalar
+
+Baixe em [Releases](https://github.com/victorcarmo2003/ClaudeAccounts/releases):
+
+- `ClaudeAccounts-<versão>.msi` — instalador por usuário (sem administrador), com atalho no menu Iniciar; ou
+- `claude-accounts.exe` — executável solto.
+
+O instalador/exe não é assinado; o SmartScreen pode avisar na primeira execução.
+
+## Compilar
 
 ```powershell
 cargo run --release
 ```
 
-Config em `%APPDATA%\ClaudeAccounts\profiles.json`. Executável padrão:
-`%LOCALAPPDATA%\Microsoft\WindowsApps\claude-desktop.exe` (alterável no rodapé).
+### Gerar o MSI
+
+Precisa do [WiX Toolset 3](https://github.com/wixtoolset/wix3/releases) (`candle.exe`/`light.exe`):
+
+```powershell
+.\installer\build-msi.ps1 -Wix "C:\caminho\wix3\bin"
+```
+
+Config em `%APPDATA%\ClaudeAccounts\profiles.json`. Backups em `%APPDATA%\ClaudeAccounts\backups`.
