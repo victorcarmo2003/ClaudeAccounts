@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Instalador por usuário (sem administrador): %LOCALAPPDATA%\Programs\Claude Accounts -->
+<!-- Instalador por usuario (sem administrador): %LOCALAPPDATA%\Programs\Claude Accounts -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="Claude Accounts" Language="1033" Version="$(var.Version)"
            Manufacturer="Claude Accounts" UpgradeCode="6B1E2F7A-3C4D-4E5F-8A9B-0C1D2E3F4A5B">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Description="Gerenciador de contas do Claude Desktop" />
-    <MajorUpgrade DowngradeErrorMessage="Já existe uma versão mais nova do Claude Accounts instalada." />
+    <MajorUpgrade DowngradeErrorMessage="Ja existe uma versao mais nova do Claude Accounts instalada." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="app.ico" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="app.ico" />
@@ -20,16 +20,18 @@
     </Directory>
 
     <DirectoryRef Id="INSTALLFOLDER">
-      <Component Id="MainExe" Guid="*">
+      <Component Id="MainExe" Guid="3F9A1C2E-7B4D-4A6E-9C85-1D2E3F4A5B6C">
         <File Id="AppExe" Source="$(var.Exe)" Name="claude-accounts.exe" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\ClaudeAccounts" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RmInstallDir" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RmProgramsDir" Directory="ProgramsDir" On="uninstall" />
         <RemoveFile Id="RmOld" Name="claude-accounts.exe.old" On="both" />
         <RemoveFile Id="RmNew" Name="claude-accounts.exe.new" On="both" />
       </Component>
     </DirectoryRef>
 
     <DirectoryRef Id="ProgramMenuFolder">
-      <Component Id="StartMenuShortcut" Guid="*">
+      <Component Id="StartMenuShortcut" Guid="8D2E4F6A-1B3C-4D5E-A7F9-0B1C2D3E4F5A">
         <Shortcut Id="AppShortcut" Name="Claude Accounts" Description="Gerenciador de contas do Claude Desktop"
                   Target="[INSTALLFOLDER]claude-accounts.exe" WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\ClaudeAccounts" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
