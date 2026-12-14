@@ -1,6 +1,6 @@
 [package]
 name = "claude-accounts"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Gerenciador de contas do Claude Desktop via --user-data-dir"
 
