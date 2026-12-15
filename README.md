@@ -17,7 +17,7 @@ Gerenciador leve (Rust + egui) para alternar entre contas do Claude Desktop usan
 
 Baixe em [Releases](https://github.com/victorcarmo2003/ClaudeAccounts/releases):
 
-- `ClaudeAccounts-<versão>.msi` — instalador por usuário (sem administrador), com atalho no menu Iniciar; ou
+- `ClaudeAccounts-<versão>.msi` — instalador por usuário (sem administrador), com atalho no menu Iniciar e na área de trabalho; ou
 - `claude-accounts.exe` — executável solto.
 
 O instalador/exe não é assinado; o SmartScreen pode avisar na primeira execução.
