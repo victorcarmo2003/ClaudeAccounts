@@ -16,6 +16,7 @@
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
     </Directory>
 
     <DirectoryRef Id="INSTALLFOLDER">
@@ -37,6 +38,14 @@
       </Component>
     </DirectoryRef>
 
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="7DE82B41-4C4B-45EC-8F36-AB69B1FF6AB2">
+        <Shortcut Id="AppDesktopShortcut" Name="Claude Accounts" Description="Gerenciador de contas"
+                  Target="[INSTALLFOLDER]claude-accounts.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\ClaudeAccounts" Name="desktop" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
     <!-- Janela do instalador + opcao "Abrir" no final -->
     <WixVariable Id="WixUILicenseRtf" Value="$(var.License)" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Abrir o Claude Accounts" />
@@ -51,6 +60,7 @@
     <Feature Id="Main" Title="Claude Accounts" Level="1">
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
     </Feature>
   </Product>
 </Wix>
